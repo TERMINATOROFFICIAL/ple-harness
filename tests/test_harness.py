@@ -1001,6 +1001,76 @@ def test_learn_context():
   assert prompt is not None
 
 
+def test_call_mcp_returns_image_dict():
+  """MCP image content should be returned as an image marker dict, not discarded."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  class MockMCPClient:
+    async def call_tool(self, name, arguments):
+      return {
+          "content": [
+              {"type": "text", "text": "Here is the drawing:"},
+              {"type": "image", "data": base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode(), "mimeType": "image/png"},
+          ],
+          "isError": False,
+      }
+
+  shared.mcp_tools = {
+      "cad__get_drawing": (MockMCPClient(), {"name": "get_drawing", "description": "Get a drawing", "inputSchema": {}}),
+  }
+  result = run(shared.call_mcp("cad__get_drawing", {}))
+  assert isinstance(result, dict), f"Expected dict for image content, got: {type(result)}"
+  assert "_image_b64" in result
+  assert result["mime"] == "image/png"
+  assert "drawing" in result["text"].lower()
+
+
+def test_call_mcp_text_only_returns_string():
+  """MCP text-only content should still return a string."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  class MockMCPClient:
+    async def call_tool(self, name, arguments):
+      return {
+          "content": [{"type": "text", "text": "Hello from MCP"}],
+          "isError": False,
+      }
+
+  shared.mcp_tools = {
+      "docs__search": (MockMCPClient(), {"name": "search", "description": "Search docs", "inputSchema": {}}),
+  }
+  result = run(shared.call_mcp("docs__search", {}))
+  assert isinstance(result, str), f"Expected string for text content, got: {type(result)}"
+  assert "Hello from MCP" in result
+
+
+def test_verify_deliverables_required_contents():
+  """Deliverable with required_contents should be semantically validated."""
+  session = MockSession()
+  session.set_file("out/report.md", "# Structural Report\n\nBeam span is 6.2 meters.\nLoad calculation included.")
+  session.set_file("out/bad_report.md", "# Report\n\nJust some text without required keywords.")
+  shared = serve.SharedState(session)
+  shared.deliverables_checklist = [
+      {"path": "out/report.md", "format": "md", "required_contents": "Must contain beam span and load calculation"},
+      {"path": "out/bad_report.md", "format": "md", "required_contents": "Must contain beam span and load calculation"},
+  ]
+  result = run(shared.verify_deliverables([]))
+  assert "PASS: out/report.md" in result, f"Expected PASS for report.md, got: {result}"
+  assert "FAIL: out/bad_report.md" in result, f"Expected FAIL for bad_report.md, got: {result}"
+  assert "missing required content" in result, f"Expected missing content message, got: {result}"
+
+
+def test_verify_deliverables_required_contents_no_checklist():
+  """verify_deliverables without checklist should still work (no content check)."""
+  session = MockSession()
+  session.set_file("out/report.md", "# Report\nContent")
+  shared = serve.SharedState(session)
+  result = run(shared.verify_deliverables(["out/report.md"]))
+  assert "PASS: out/report.md" in result
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":

@@ -798,7 +798,10 @@ class RoleAgent:
           _, tool_spec = self.shared.mcp_tools[name]
           if not self.shared.is_mcp_read_only(name, tool_spec):
             return f"error: MCP tool '{name}' is not read-only and cannot be called in read-only mode"
-        return clip(await self.shared.call_mcp(name, args))
+        result = await self.shared.call_mcp(name, args)
+        if isinstance(result, dict) and "_image_b64" in result:
+          return result
+        return clip(result)
       return f"error: there is no tool named {name}"
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
@@ -2006,17 +2009,32 @@ except Exception as e:
       return f"error: {type(exc).__name__}: {exc}"
 
   async def call_mcp(self, tool_name: str, arguments: dict) -> str:
-    """Calls an MCP tool and formats the result as text."""
+    """Calls an MCP tool and formats the result.
+
+    Returns a string for text results, or a dict with '_image_b64', 'mime',
+    and 'text' keys when the MCP server returns image content. The caller
+    (execute_call) converts image dicts into a tool message + user image
+    message, same as the local view_image path.
+    """
     if tool_name not in self.mcp_tools:
       return f"error: no tool named {tool_name!r}; use mcp_find"
     client, t = self.mcp_tools[tool_name]
     result = await client.call_tool(t["name"], arguments)
     parts = []
+    image_items = []
     content = result.get("content") if isinstance(result.get("content"), list) else []
     for item in content:
       kind = item.get("type") if isinstance(item, dict) else None
       if kind == "text":
         parts.append(str(item.get("text", "")))
+      elif kind == "image":
+        # MCP image content: {type: "image", data: <base64>, mimeType: "image/png"}
+        data = item.get("data", "")
+        mime = item.get("mimeType", "image/png")
+        if data:
+          image_items.append({"_image_b64": data, "mime": mime})
+      elif kind == "audio":
+        parts.append(f"[audio content from MCP: {len(item.get('data', ''))} bytes base64]")
       elif kind == "resource":
         parts.append(json.dumps(item.get("resource"))[:RESULT_CHARS])
       elif kind == "resource_link":
@@ -2026,7 +2044,20 @@ except Exception as e:
     if not parts and result.get("structuredContent") is not None:
       parts.append(json.dumps(result["structuredContent"]))
     text = "\n".join(parts) or "(no content)"
-    return f"error: {text}" if result.get("isError") else text
+    if result.get("isError"):
+      return f"error: {text}"
+    # If MCP returned image content, return image marker dict(s).
+    # execute_call handles a single image marker; for multiple images we
+    # return the first as the marker and append notes about the rest.
+    if image_items:
+      first = image_items[0]
+      note = f"MCP tool '{tool_name}' returned {len(image_items)} image(s)."
+      if len(image_items) > 1:
+        note += f" Showing first; {len(image_items) - 1} more not displayed."
+      if parts:
+        note += "\n" + text
+      return {**first, "text": note}
+    return text
 
   async def verify_deliverables(self, paths: list[str]) -> str:
     """Checks that deliverable files exist, are non-empty, and are readable.
@@ -2060,8 +2091,10 @@ except Exception as e:
       )
       label = path
       expected_format = None
+      required_contents = None
       if checklist_entry:
         expected_format = checklist_entry.get("format", "")
+        required_contents = checklist_entry.get("required_contents")
         label = f"{path} [{expected_format}]"
       try:
         result = await self.session.exec(f"test -f {quoted} && echo 'EXISTS' || echo 'MISSING'")
@@ -2082,8 +2115,15 @@ except Exception as e:
         if format_check:
           report.append(f"  FAIL: {label} — {format_check}")
           all_ok = False
-        else:
-          report.append(f"  PASS: {label} — {size} bytes, format valid")
+          continue
+        # Semantic content validation against required_contents
+        if required_contents:
+          content_check = await self._validate_required_contents(full_path, expected_format, required_contents)
+          if content_check:
+            report.append(f"  FAIL: {label} — {content_check}")
+            all_ok = False
+            continue
+        report.append(f"  PASS: {label} — {size} bytes, format valid")
       except Exception as exc:
         report.append(f"  NOT_VERIFIED: {label} — {exc}")
         all_ok = False
@@ -2154,6 +2194,66 @@ except Exception as e:
       if "image" not in file_type:
         return f"expected image but file is '{file_type}'"
 
+    return None
+
+  async def _validate_required_contents(self, full_path: str, expected_format: str | None, required_contents: str) -> str | None:
+    """Validates that a file contains the required content keywords.
+
+    Extracts meaningful keywords from the required_contents description and
+    checks whether they appear in the file. Works for text-based formats
+    (md, txt, csv, json, xml, py, etc.). For binary formats (pdf, docx,
+    xlsx), extracts text via available tools when possible.
+
+    Returns None if content check passes or cannot be performed,
+    or an error message if required content is missing.
+    """
+    if not required_contents:
+      return None
+
+    # Extract keywords: split on common delimiters, filter stopwords and short tokens
+    stopwords = {"must", "contain", "include", "the", "a", "an", "and", "or", "of", "to", "in", "for", "with", "be", "is", "are", "was", "were", "has", "have", "had", "do", "does", "did", "will", "would", "could", "should", "may", "might", "can", "this", "that", "these", "those", "it", "its", "as", "at", "by", "from", "on", "not", "but", "if", "then", "than", "so", "such", "into", "over", "after", "before", "between", "through", "during", "under", "above", "below", "up", "down", "out", "off", "again", "further", "once", "here", "there", "when", "where", "why", "how", "all", "each", "few", "more", "most", "other", "some", "only", "own", "same", "too", "very", "just", "about", "above", "below", "until", "while"}
+    words = re.findall(r"[a-zA-Z][a-zA-Z0-9_\-\.]+", required_contents.lower())
+    keywords = [w for w in words if len(w) >= 3 and w not in stopwords]
+    if not keywords:
+      return None  # No meaningful keywords to check
+
+    fmt = (expected_format or "").lower()
+    text_formats = {"md", "markdown", "txt", "text", "csv", "json", "xml", "yaml", "yml", "py", "js", "ts", "html", "css", "log"}
+
+    if fmt in text_formats or not fmt:
+      # Read file directly and search for keywords
+      try:
+        data = await self.session.read_file(full_path)
+        text = data.decode("utf-8", errors="replace").lower()
+      except Exception:
+        # Fall back to bash cat
+        result = await self.session.exec(f"cat {shlex.quote(full_path)} 2>/dev/null | head -c 200000", timeout_sec=15)
+        text = result.get("output", "").lower()
+      missing = [kw for kw in keywords if kw not in text]
+      if missing:
+        return f"missing required content: {', '.join(missing[:5])}"
+      return None
+
+    # For binary formats, try to extract text using appropriate tools
+    quoted = shlex.quote(full_path)
+    extract_cmd = None
+    if fmt == "pdf":
+      extract_cmd = f"python3 -c {shlex.quote('import sys; from pypdf import PdfReader; r=PdfReader(sys.argv[1]); print(chr(10).join((p.extract_text() or \"\") for p in r.pages))')} {quoted}"
+    elif fmt == "docx":
+      extract_cmd = f"python3 -c {shlex.quote('import sys; from docx import Document; d=Document(sys.argv[1]); print(chr(10).join(p.text for p in d.paragraphs))')} {quoted}"
+    elif fmt == "xlsx":
+      extract_cmd = f"python3 -c {shlex.quote('import sys; from openpyxl import load_workbook; wb=load_workbook(sys.argv[1], data_only=True); print(chr(10).join(str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.value is not None))')} {quoted}"
+
+    if extract_cmd:
+      result = await self.session.exec(extract_cmd, timeout_sec=30)
+      if result.get("exit_code") == 0:
+        text = result.get("output", "").lower()
+        missing = [kw for kw in keywords if kw not in text]
+        if missing:
+          return f"missing required content: {', '.join(missing[:5])}"
+        return None
+
+    # Cannot extract text from this format — note as limitation, not a failure
     return None
 
   async def verify_calc(self, expression: str) -> str:
