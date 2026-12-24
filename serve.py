@@ -883,15 +883,24 @@ class RoleAgent:
           for i, (call, args) in enumerate(zip(reply.calls.values(), arguments))
       ]
       results = await asyncio.gather(*tasks, return_exceptions=True)
+      # Collect all tool messages first, then image messages at the end
+      # This ensures valid conversation order: all tool results for the
+      # assistant's tool_calls must come before any user messages
+      tool_messages = []
+      image_messages = []
       for i, (call, result) in enumerate(zip(reply.calls.values(), results)):
         if isinstance(result, Exception):
           call_id = call["id"] or f"call_{len(self.messages) + i}"
-          self.messages.append({"role": "tool", "tool_call_id": call_id, "content": f"error: {result}"})
+          tool_messages.append({"role": "tool", "tool_call_id": call_id, "content": f"error: {result}"})
           continue
         tool_msg, image_msg = result
-        self.messages.append(tool_msg)
+        tool_messages.append(tool_msg)
         if image_msg:
-          self.messages.append(image_msg)
+          image_messages.append(image_msg)
+      # Append all tool messages first (fulfills all tool_call_ids)
+      self.messages.extend(tool_messages)
+      # Then append image user messages
+      self.messages.extend(image_messages)
       if left is not None:
         # Append time annotation safely - handle both string and list content
         last_msg = self.messages[-1]
@@ -1827,8 +1836,10 @@ class SharedState:
           None,
       )
       label = path
+      expected_format = None
       if checklist_entry:
-        label = f"{path} [{checklist_entry.get('format', '?')}]"
+        expected_format = checklist_entry.get("format", "")
+        label = f"{path} [{expected_format}]"
       try:
         result = await self.session.exec(f"test -f {quoted} && echo 'EXISTS' || echo 'MISSING'")
         exists = "EXISTS" in result.get("output", "")
@@ -1842,13 +1853,85 @@ class SharedState:
         if size == 0:
           report.append(f"  FAIL: {label} — EMPTY (0 bytes)")
           all_ok = False
+          continue
+        # Format-specific validation
+        format_check = await self._validate_file_format(full_path, expected_format)
+        if format_check:
+          report.append(f"  FAIL: {label} — {format_check}")
+          all_ok = False
         else:
-          report.append(f"  PASS: {label} — {size} bytes")
+          report.append(f"  PASS: {label} — {size} bytes, format valid")
       except Exception as exc:
         report.append(f"  NOT_VERIFIED: {label} — {exc}")
         all_ok = False
     status = "ALL DELIVERABLES PASS" if all_ok else "SOME DELIVERABLES FAILED OR NOT VERIFIED"
     return f"{status}:\n" + "\n".join(report)
+
+  async def _validate_file_format(self, full_path: str, expected_format: str | None) -> str | None:
+    """Validates that a file matches its expected format.
+
+    Returns None if valid, or an error message if invalid.
+    Uses `file` command and format-specific checks.
+    """
+    if not expected_format:
+      return None  # No format specified, skip validation
+
+    expected_format = expected_format.lower()
+    quoted = shlex.quote(full_path)
+
+    # Use `file` command to detect actual format
+    result = await self.session.exec(f"file -b {quoted}", timeout_sec=10)
+    file_type = result.get("output", "").strip().lower()
+
+    # Format-specific checks
+    if expected_format in ("pdf",):
+      if "pdf" not in file_type:
+        return f"expected PDF but file is '{file_type}'"
+      # Try to open with pypdf
+      check = await self.session.exec(
+          f"python3 -c {shlex.quote('import sys; from pypdf import PdfReader; PdfReader(sys.argv[1])')} {quoted}",
+          timeout_sec=30,
+      )
+      if check.get("exit_code") != 0:
+        return "PDF is corrupt or unreadable"
+
+    elif expected_format in ("docx", "xlsx", "pptx"):
+      # Office formats are ZIP files
+      if "zip" not in file_type and "microsoft" not in file_type and "office" not in file_type:
+        return f"expected {expected_format.upper()} but file is '{file_type}'"
+      # Try to open with appropriate library
+      lib_map = {"docx": "docx", "xlsx": "openpyxl", "pptx": "pptx"}
+      lib = lib_map.get(expected_format, "zipfile")
+      if lib == "docx":
+        script = f"import sys; from docx import Document; Document(sys.argv[1])"
+      elif lib == "openpyxl":
+        script = f"import sys; from openpyxl import load_workbook; load_workbook(sys.argv[1])"
+      else:
+        script = f"import sys, zipfile; zipfile.ZipFile(sys.argv[1]).testzip()"
+      check = await self.session.exec(
+          f"python3 -c {shlex.quote(script)} {quoted}",
+          timeout_sec=30,
+      )
+      if check.get("exit_code") != 0:
+        return f"{expected_format.upper()} is corrupt or unreadable"
+
+    elif expected_format in ("ifc",):
+      if "ifc" not in file_type and "iso" not in file_type and "text" not in file_type:
+        return f"expected IFC but file is '{file_type}'"
+
+    elif expected_format in ("dxf",):
+      if "dxf" not in file_type and "autocad" not in file_type and "text" not in file_type:
+        return f"expected DXF but file is '{file_type}'"
+
+    elif expected_format in ("csv",):
+      if "csv" not in file_type and "text" not in file_type and "ascii" not in file_type:
+        return f"expected CSV but file is '{file_type}'"
+
+    elif expected_format in ("png", "jpg", "jpeg", "gif", "webp"):
+      if "image" not in file_type:
+        return f"expected image but file is '{file_type}'"
+
+    return None
 
   async def verify_calc(self, expression: str) -> str:
     """Safely evaluates a mathematical expression using AST whitelist.
@@ -2012,6 +2095,7 @@ async def solve(session: taskbridge.Session) -> str:
   summary = await worker.run(until(CHECK_SHARE), final=True)
 
   # Phase 3: Verifier + fix rounds
+  verification_status = "NOT_VERIFIED"  # Track verification state
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
@@ -2025,9 +2109,14 @@ async def solve(session: taskbridge.Session) -> str:
     # Empty, timed-out, or error verdicts are treated as gaps requiring fixes.
     normalized = verdict.strip("*_. \r\n\t").upper()
     is_pass = normalized == "PASS"
-    if is_pass or not time_for(WRAP_UP_SEC):
+    if is_pass:
+      verification_status = "VERIFIED"
+      break
+    if not time_for(WRAP_UP_SEC):
+      verification_status = "NOT_VERIFIED_TIMEOUT"
       break
     # Empty or error verdict: treat as a gap so the worker gets another chance
+    verification_status = "GAPS_FOUND"
     gap_text = verdict if verdict.strip() else "(verifier returned no verdict - please double-check all deliverables)"
     worker.messages.append({
         "role": "user",
@@ -2035,7 +2124,18 @@ async def solve(session: taskbridge.Session) -> str:
     })
     summary = await worker.run(WRAP_UP_SEC, final=True) or summary
 
-  return summary or session.final_message
+  # Append verification status to final message
+  final = summary or session.final_message or "Task completed."
+  status_labels = {
+      "VERIFIED": "✅ VERIFIED: All deliverables passed independent review.",
+      "GAPS_FOUND": "⚠️ GAPS FOUND: Verification identified issues that may need attention.",
+      "NOT_VERIFIED_TIMEOUT": "⏱️ NOT VERIFIED: Time expired before verification could complete.",
+      "NOT_VERIFIED": "❓ NOT VERIFIED: Verification was not completed.",
+  }
+  status_label = status_labels.get(verification_status, "")
+  if status_label:
+    final = f"{final}\n\n---\n{status_label}"
+  return final
 
 
 if __name__ == "__main__":
