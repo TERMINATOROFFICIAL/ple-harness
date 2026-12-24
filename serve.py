@@ -681,6 +681,25 @@ class SharedState:
     status = "ALL DELIVERABLES VERIFIED" if all_ok else "SOME DELIVERABLES MISSING OR INVALID"
     return f"{status}:\n" + "\n".join(report)
 
+  async def verify_calc(self, expression: str) -> str:
+    """Evaluates a Python expression in the task container for calculation verification.
+
+    Args:
+      expression: Python expression to evaluate (e.g., '2 * 3.14 * 5')
+
+    Returns:
+      The result or an error message
+    """
+    try:
+      # Use python3 to evaluate the expression safely
+      cmd = f"python3 -c \"print({expression})\""
+      result = await self.session.exec(cmd, timeout_sec=30)
+      if result.get("exit_code") == 0:
+        return f"Result: {result.get('output', '').strip()}"
+      return f"Error: {result.get('output', 'Unknown error').strip()}"
+    except Exception as exc:
+      return f"Error: {type(exc).__name__}: {exc}"
+
   async def compact(self, force: bool = False) -> bool:
     """Compacts conversation history. No-op for shared state (roles manage their own)."""
     return False
