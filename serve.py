@@ -476,18 +476,25 @@ class RoleAgent:
         })
         continue
       nudges, head = 0, ""
-      for call, args in zip(reply.calls.values(), arguments):
-        await self.session.log(
-            f"{call['name']} {call['arguments'][:200]}"
-        )
+      # Execute independent tool calls in parallel
+      async def execute_call(call, args, idx):
+        await self.session.log(f"{call['name']} {call['arguments'][:200]}")
         result = (
             await self.run_tool(call["name"], args)
             if isinstance(args, dict)
             else args
         )
-        self.messages.append(
-            {"role": "tool", "tool_call_id": call["id"] or f"call_{len(self.messages)}", "content": result}
-        )
+        return {"role": "tool", "tool_call_id": call["id"] or f"call_{idx}", "content": result}
+
+      tasks = [
+          execute_call(call, args, len(self.messages) + i)
+          for i, (call, args) in enumerate(zip(reply.calls.values(), arguments))
+      ]
+      results = await asyncio.gather(*tasks, return_exceptions=True)
+      for i, result in enumerate(results):
+        if isinstance(result, Exception):
+          result = {"role": "tool", "tool_call_id": f"call_{i}", "content": f"error: {result}"}
+        self.messages.append(result)
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int((self.session.time_left() - until) // 60)} minutes left for this step]"
 
@@ -662,13 +669,36 @@ async def solve(session: taskbridge.Session) -> str:
   worker_tools = list(BASE_TOOLS)
   verifier_tools = list(READ_ONLY_TOOLS)
 
-  # Add MCP tools
+  # Add MCP tools: direct exposure for small catalogs, find/call for large
   if shared.mcp_tools:
-    # For now, always use mcp_find/mcp_call pattern for all roles
-    # Direct exposure could be added later
-    planner_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
-    worker_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
-    verifier_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
+    direct_functions = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": {
+                    k: v for k, v in (t.get("inputSchema") or {}).items()
+                    if k != "$schema"
+                } or {"type": "object", "properties": {}},
+            },
+        }
+        for name, (_, t) in shared.mcp_tools.items()
+    ]
+    if (
+        len(json.dumps(direct_functions)) <= DIRECT_MCP_CHARS
+        and len(worker_tools) + len(direct_functions) <= MAX_TOOLS
+    ):
+      # Small catalog: expose directly
+      planner_tools += direct_functions
+      worker_tools += direct_functions
+      verifier_tools += direct_functions
+      mcp_section = MCP_DIRECT
+    else:
+      # Large catalog: use mcp_find/mcp_call
+      planner_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
+      worker_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
+      verifier_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
 
   # Phase 1: Planner (read-only)
   planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True)
