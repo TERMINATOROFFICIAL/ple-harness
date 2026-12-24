@@ -217,6 +217,16 @@ DOC_TOOLS = [
         path={"type": "string", "description": "Path to the .xlsx file"},
         sheet={"type": "string", "description": "Optional: specific sheet name to read"},
     ),
+    tool(
+        "check_deliverables",
+        "Verify that deliverable files exist, are non-empty, and are readable. Checks each path you provide.",
+        ["paths"],
+        paths={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "List of file paths to verify",
+        },
+    ),
 ]
 
 
@@ -494,11 +504,14 @@ class RoleAgent:
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
       if name == "mcp_call":
+        if self.read_only:
+          return f"error: mcp_call is not allowed in read-only mode"
         name = str(args.get("tool", ""))
         args = args.get("arguments") or {}
         if isinstance(args, str):
           args = json.loads(args)
       if name == "mcp_find":
+        # mcp_find is read-only (searching schemas), allowed in all roles
         return self.shared.find_mcp(str(args.get("query", "")))
       handler = {
           "bash": self.shared.bash,
@@ -508,6 +521,7 @@ class RoleAgent:
           "read_pdf": self.shared.read_pdf,
           "read_docx": self.shared.read_docx,
           "read_xlsx": self.shared.read_xlsx,
+          "check_deliverables": self.shared.verify_deliverables,
       }.get(name)
       if handler:
         if self.read_only:
@@ -527,7 +541,7 @@ class RoleAgent:
         return clip(await handler(**args))
       if name in self.shared.mcp_tools:
         if self.read_only:
-          return f"error: MCP tools are not allowed in this role"
+          return f"error: MCP tools are not allowed in read-only mode"
         return clip(await self.shared.call_mcp(name, args))
       return f"error: there is no tool named {name}"
     except taskbridge.TaskError as exc:
@@ -987,13 +1001,17 @@ async def solve(session: taskbridge.Session) -> str:
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
     verdict = await verifier.run(until(CHECK_SHARE / 2))
     await session.log(f"verifier: {verdict[:1000]}")
-    # PASS alone (any case, with optional Markdown/formatting) or empty = no gaps
-    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(WRAP_UP_SEC):
+    # FAIL-CLOSED: only explicit "PASS" (any case, optional Markdown) means no gaps.
+    # Empty, timed-out, or error verdicts are treated as gaps requiring fixes.
+    normalized = verdict.strip("*_. \r\n\t").upper()
+    is_pass = normalized == "PASS"
+    if is_pass or not time_for(WRAP_UP_SEC):
       break
-    # Send gaps back to worker
+    # Empty or error verdict: treat as a gap so the worker gets another chance
+    gap_text = verdict if verdict.strip() else "(verifier returned no verdict - please double-check all deliverables)"
     worker.messages.append({
         "role": "user",
-        "content": f"A reviewer checked your files and found these gaps:\n{verdict}\n\nFix them, then reply with your updated summary.",
+        "content": f"A reviewer checked your files and found these gaps:\n{gap_text}\n\nFix them, then reply with your updated summary.",
     })
     summary = await worker.run(WRAP_UP_SEC, final=True) or summary
 

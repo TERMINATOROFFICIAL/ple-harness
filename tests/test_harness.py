@@ -319,6 +319,40 @@ def test_verify_calc():
   assert "Result:" in result
 
 
+def test_check_deliverables_tool():
+  session = MockSession()
+  session.set_file("out/report.md", "# Report")
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS + serve.DOC_TOOLS, "test")
+  result = run(agent.run_tool("check_deliverables", {"paths": ["out/report.md", "out/missing.txt"]}))
+  assert "OK: out/report.md" in result
+  assert "MISSING: out/missing.txt" in result
+
+
+def test_read_only_blocks_mcp_call():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  result = run(agent.run_tool("mcp_call", {"tool": "some_tool", "arguments": {}}))
+  assert "not allowed" in result
+
+
+def test_read_only_blocks_bash_write():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  result = run(agent.run_tool("bash", {"command": "echo test > /tmp/file"}))
+  assert "not allowed" in result
+
+
+def test_read_only_allows_bash_read():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  result = run(agent.run_tool("bash", {"command": "ls -la"}))
+  assert "error" not in result.lower() or "Simulated" in result
+
+
 # === Test document tools ===
 
 def test_read_pdf_uses_exec():
