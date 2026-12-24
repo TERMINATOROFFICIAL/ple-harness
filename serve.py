@@ -419,12 +419,18 @@ class Reply:
     an unseen index or call_id always starts a new call entry. Only a
     delta with neither index nor id nor a new function name continues
     the most recent call.
+
+    Also captures extra_content (e.g. Google's thought_signature) which
+    must be preserved when sending the tool call back to the model.
     """
     index = getattr(part, "index", None)
     call_id = getattr(part, "id", None) or ""
     function = getattr(part, "function", None)
     name = (getattr(function, "name", None) or "") if function else ""
     args = (getattr(function, "arguments", None) or "") if function else ""
+    # Capture extra_content (e.g. Google thought_signature) from model_extra
+    extra = getattr(part, "model_extra", None) or {}
+    extra_content = extra.get("extra_content") or getattr(part, "extra_content", None)
 
     # Look up by index first, then by id
     key = self._by_index.get(index) if index is not None else None
@@ -444,6 +450,8 @@ class Reply:
 
     if key not in self.calls:
       self.calls[key] = {"id": call_id, "name": name, "arguments": args}
+      if extra_content:
+        self.calls[key]["extra_content"] = extra_content
       if call_id:
         self._by_id[call_id] = key
       if index is not None:
@@ -455,21 +463,30 @@ class Reply:
         self._by_id[call_id] = key
       if name:
         call["name"] = name
+      if extra_content:
+        call["extra_content"] = extra_content
       call["arguments"] += args
     self._last = key
 
   def message(self):
-    """Returns the accumulated message as a dict for conversation history."""
+    """Returns the accumulated message as a dict for conversation history.
+
+    Preserves extra_content (e.g. Google thought_signature) in tool_calls
+    so the model API accepts the conversation history on subsequent turns.
+    """
     msg = {"role": "assistant", "content": self.text or None}
     if self.calls:
-      msg["tool_calls"] = [
-          {
-              "id": c["id"] or f"call_{k}",
-              "type": "function",
-              "function": {"name": c["name"], "arguments": c["arguments"]},
-          }
-          for k, c in sorted(self.calls.items())
-      ]
+      tool_calls = []
+      for k, c in sorted(self.calls.items()):
+        tc = {
+            "id": c["id"] or f"call_{k}",
+            "type": "function",
+            "function": {"name": c["name"], "arguments": c["arguments"]},
+        }
+        if c.get("extra_content"):
+          tc["extra_content"] = c["extra_content"]
+        tool_calls.append(tc)
+      msg["tool_calls"] = tool_calls
     return {k: v for k, v in msg.items() if v is not None}
 
 

@@ -1169,6 +1169,52 @@ def test_view_image_pdf_fallback_to_pdftoppm():
   assert "pdftoppm" in result.get("text", "")
 
 
+def test_reply_preserves_thought_signature():
+  """Reply should preserve extra_content (thought_signature) in tool calls."""
+  reply = serve.Reply()
+
+  class MockFunction:
+    name = "write_file"
+    arguments = '{"path": "test.txt"}'
+
+  class MockPart:
+    index = 0
+    id = "call_123"
+    function = MockFunction()
+    model_extra = {"extra_content": {"google": {"thought_signature": "sig_abc123"}}}
+
+  reply.add_call(MockPart())
+  msg = reply.message()
+  assert "tool_calls" in msg
+  tc = msg["tool_calls"][0]
+  assert "extra_content" in tc, f"Expected extra_content in tool call, got: {tc}"
+  assert tc["extra_content"]["google"]["thought_signature"] == "sig_abc123"
+
+
+def test_reply_message_without_extra_content():
+  """Reply should work normally when no extra_content is present."""
+  reply = serve.Reply()
+
+  class MockFunction:
+    name = "bash"
+    arguments = '{"command": "ls"}'
+
+  class MockPart:
+    index = 0
+    id = "call_456"
+    function = MockFunction()
+    model_extra = None
+
+  reply.add_call(MockPart())
+  msg = reply.message()
+  assert "tool_calls" in msg
+  tc = msg["tool_calls"][0]
+  assert tc["id"] == "call_456"
+  assert tc["function"]["name"] == "bash"
+  # No extra_content key when not present
+  assert "extra_content" not in tc or tc.get("extra_content") is None
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":
