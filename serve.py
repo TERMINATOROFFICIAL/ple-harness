@@ -245,6 +245,27 @@ DOC_TOOLS = [
         path={"type": "string", "description": "Path to the image file or PDF"},
         page={"type": "integer", "description": "For PDFs: page number to render (1-indexed, default 1)"},
     ),
+    tool(
+        "read_image_ocr",
+        "Extract text from a scanned image or PDF page using OCR (Tesseract). Useful for scanned drawings and documents without text layers.",
+        ["path"],
+        path={"type": "string", "description": "Path to the image file or PDF"},
+        page={"type": "integer", "description": "For PDFs: page number to OCR (1-indexed, default 1)"},
+        lang={"type": "string", "description": "OCR language (default 'eng')"},
+    ),
+    tool(
+        "validate_engineering",
+        "Perform deterministic engineering validation checks. Supports unit conversion verification, calculation sanity checks, and constraint validation.",
+        ["check_type", "values"],
+        check_type={
+            "type": "string",
+            "description": "Type of check: 'unit_conversion', 'sanity_check', 'constraint', 'load_calc'",
+        },
+        values={
+            "type": "object",
+            "description": "Check-specific parameters (see tool description for details)",
+        },
+    ),
 ]
 
 
@@ -541,6 +562,8 @@ class RoleAgent:
           "read_xlsx": self.shared.read_xlsx,
           "check_deliverables": self.shared.verify_deliverables,
           "view_image": self.shared.view_image,
+          "read_image_ocr": self.shared.read_image_ocr,
+          "validate_engineering": self.shared.validate_engineering,
       }.get(name)
       if handler:
         if self.read_only:
@@ -854,17 +877,37 @@ class SharedState:
     return f"error: {result.get('output', 'docx parsing failed')}"
 
   async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
-    """Extracts data from an Excel spreadsheet using python3 in the task container."""
+    """Extracts data from an Excel spreadsheet using python3 in the task container.
+
+    Shows both formulas and computed values for each cell.
+    """
     full_path = self.path(path)
     sheet_arg = f"'{sheet}'" if sheet else "None"
     script = (
         "import sys; "
         "from openpyxl import load_workbook; "
-        f"wb = load_workbook('{full_path}', data_only=False); "
-        f"sheets = [{sheet_arg}] if {sheet_arg} else wb.sheetnames; "
-        "[print(f'=== Sheet: {sn} ===') or [[print(' | '.join(f'{c.coordinate}={c.value}' for c in row if c.value is not None)) for row in wb[sn].iter_rows() if any(c.value is not None for c in row)] for sn in sheets]"
+        f"path = '{full_path}'; "
+        "wb_f = load_workbook(path, data_only=False); "
+        "wb_v = load_workbook(path, data_only=True); "
+        f"sheets = [{sheet_arg}] if {sheet_arg} else wb_f.sheetnames; "
+        "exec('''"
+        "for sn in sheets:\\n"
+        "    print(f'=== Sheet: {sn} ===')\\n"
+        "    ws_f, ws_v = wb_f[sn], wb_v[sn]\\n"
+        "    for row in ws_f.iter_rows():\\n"
+        "        vals = []\\n"
+        "        for c in row:\\n"
+        "            if c.value is not None:\\n"
+        "                v = ws_v[c.coordinate].value\\n"
+        "                if isinstance(c.value, str) and c.value.startswith('='):\\n"
+        "                    vals.append(f'{c.coordinate}={c.value} -> {v}')\\n"
+        "                else:\\n"
+        "                    vals.append(f'{c.coordinate}={c.value}')\\n"
+        "        if vals:\\n"
+        "            print(' | '.join(vals))\\n"
+        "'''"
+        ")"
     )
-    import shlex
     cmd = f"python3 -c {shlex.quote(script)}"
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("exit_code") == 0:
@@ -932,6 +975,161 @@ class SharedState:
       }
     except Exception as exc:
       return f"error viewing image: {type(exc).__name__}: {exc}"
+
+  async def read_image_ocr(self, path: str, page: int = 1, lang: str = "eng") -> str:
+    """Extracts text from a scanned image or PDF page using Tesseract OCR.
+
+    Runs tesseract in the task container. For PDFs, renders the page first.
+
+    Args:
+      path: Path to image file or PDF
+      page: For PDFs, page number to OCR (1-indexed)
+      lang: OCR language (default 'eng')
+
+    Returns:
+      Extracted text or error message
+    """
+    full_path = self.path(path)
+    try:
+      # Check if tesseract is available
+      check = await self.session.exec("which tesseract", timeout_sec=10)
+      if check.get("exit_code") != 0:
+        return "error: tesseract is not installed in the task container. Install with: apt-get install tesseract-ocr"
+
+      if ".pdf" in full_path.lower():
+        # Render PDF page to image first, then OCR
+        script = (
+            "import sys; "
+            "from pypdf import PdfReader; "
+            "from PIL import Image; "
+            "import io; "
+            f"r = PdfReader('{full_path}'); "
+            f"page = r.pages[{page - 1}]; "
+            "imgs = page.images; "
+            "img = Image.open(io.BytesIO(imgs[0].data)) if imgs else None; "
+            "img.save('/tmp/ocr_page.png') if img else print('NO_IMAGE')"
+        )
+        cmd = f"python3 -c {shlex.quote(script)} && tesseract /tmp/ocr_page.png stdout -l {shlex.quote(lang)} 2>/dev/null"
+      else:
+        # Direct image OCR
+        cmd = f"tesseract {shlex.quote(full_path)} stdout -l {shlex.quote(lang)} 2>/dev/null"
+
+      result = await self.session.exec(cmd, timeout_sec=120)
+      if result.get("exit_code") == 0:
+        return result.get("output", "(no text extracted)") or "(no text extracted - image may be blank or too low resolution)"
+      return f"error: OCR failed: {result.get('output', 'Unknown error')}"
+    except Exception as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+
+  async def validate_engineering(self, check_type: str, values: dict) -> str:
+    """Performs deterministic engineering validation checks.
+
+    Supported check types:
+    - unit_conversion: Convert between units and verify
+    - sanity_check: Check if a value is within plausible bounds
+    - constraint: Verify a value satisfies a constraint
+    - load_calc: Calculate loads (bending moment, shear, etc.)
+
+    Args:
+      check_type: Type of validation check
+      values: Check-specific parameters
+
+    Returns:
+      Validation result with PASS/FAIL and details
+    """
+    try:
+      if check_type == "unit_conversion":
+        # Convert between common engineering units
+        from_value = values.get("from_value")
+        from_unit = values.get("from_unit", "")
+        to_unit = values.get("to_unit", "")
+        if from_value is None:
+          return "error: from_value is required"
+        # Common conversions
+        conversions = {
+            ("mm", "m"): lambda v: v / 1000,
+            ("m", "mm"): lambda v: v * 1000,
+            ("kN", "N"): lambda v: v * 1000,
+            ("N", "kN"): lambda v: v / 1000,
+            ("kN/m", "N/m"): lambda v: v * 1000,
+            ("MPa", "Pa"): lambda v: v * 1e6,
+            ("Pa", "MPa"): lambda v: v / 1e6,
+            ("deg", "rad"): lambda v: v * 3.14159265359 / 180,
+            ("rad", "deg"): lambda v: v * 180 / 3.14159265359,
+        }
+        key = (from_unit, to_unit)
+        if key in conversions:
+          result = conversions[key](float(from_value))
+          return f"PASS: {from_value} {from_unit} = {result:.6g} {to_unit}"
+        return f"FAIL: No conversion available from '{from_unit}' to '{to_unit}'"
+
+      elif check_type == "sanity_check":
+        # Check if value is within plausible bounds
+        value = values.get("value")
+        min_val = values.get("min", float("-inf"))
+        max_val = values.get("max", float("inf"))
+        label = values.get("label", "value")
+        if value is None:
+          return "error: value is required"
+        v = float(value)
+        if min_val <= v <= max_val:
+          return f"PASS: {label} = {v} is within [{min_val}, {max_val}]"
+        return f"FAIL: {label} = {v} is outside plausible range [{min_val}, {max_val}]"
+
+      elif check_type == "constraint":
+        # Verify value satisfies a constraint
+        value = values.get("value")
+        operator = values.get("operator", "<=")
+        limit = values.get("limit")
+        label = values.get("label", "value")
+        if value is None or limit is None:
+          return "error: value and limit are required"
+        v, lim = float(value), float(limit)
+        ops = {
+            "<=": v <= lim,
+            "<": v < lim,
+            ">=": v >= lim,
+            ">": v > lim,
+            "==": abs(v - lim) < 1e-9,
+        }
+        if operator in ops and ops[operator]:
+          return f"PASS: {label} = {v} {operator} {lim} (constraint satisfied)"
+        return f"FAIL: {label} = {v} {operator} {lim} (constraint VIOLATED)"
+
+      elif check_type == "load_calc":
+        # Calculate common structural loads
+        calc_type = values.get("calc", "")
+        if calc_type == "bending_moment":
+          # M = w*L^2/8 for simply supported beam with UDL
+          w = values.get("w")  # load in kN/m
+          L = values.get("L")  # span in m
+          if w is None or L is None:
+            return "error: w (kN/m) and L (m) are required"
+          M = float(w) * float(L) ** 2 / 8
+          return f"Bending moment: M = {M:.2f} kN·m (w={w} kN/m, L={L} m, simply supported UDL)"
+        elif calc_type == "shear_force":
+          # V = w*L/2 for simply supported beam with UDL
+          w = values.get("w")
+          L = values.get("L")
+          if w is None or L is None:
+            return "error: w (kN/m) and L (m) are required"
+          V = float(w) * float(L) / 2
+          return f"Shear force: V = {V:.2f} kN (w={w} kN/m, L={L} m, simply supported UDL)"
+        elif calc_type == "deflection":
+          # delta = 5*w*L^4/(384*E*I) for simply supported beam
+          w = values.get("w")
+          L = values.get("L")
+          E = values.get("E")  # Young's modulus in kN/m^2
+          I = values.get("I")  # moment of inertia in m^4
+          if None in (w, L, E, I):
+            return "error: w, L, E, I are required"
+          delta = 5 * float(w) * float(L) ** 4 / (384 * float(E) * float(I))
+          return f"Deflection: delta = {delta*1000:.2f} mm (5wL^4/384EI)"
+        return f"error: unknown load_calc type '{calc_type}'"
+
+      return f"error: unknown check_type '{check_type}'"
+    except Exception as exc:
+      return f"error: {type(exc).__name__}: {exc}"
 
   async def call_mcp(self, tool_name: str, arguments: dict) -> str:
     """Calls an MCP tool and formats the result as text."""

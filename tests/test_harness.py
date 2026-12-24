@@ -368,6 +368,54 @@ def test_view_image_returns_dict():
   assert "data:image/png;base64," in result["content"][1]["image_url"]["url"]
 
 
+def test_validate_engineering_unit_conversion():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.validate_engineering("unit_conversion", {
+      "from_value": 1000, "from_unit": "mm", "to_unit": "m"
+  }))
+  assert "PASS" in result
+  assert "1 m" in result
+
+
+def test_validate_engineering_sanity_check():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.validate_engineering("sanity_check", {
+      "value": 450, "min": 100, "max": 1000, "label": "beam depth"
+  }))
+  assert "PASS" in result
+
+
+def test_validate_engineering_constraint():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.validate_engineering("constraint", {
+      "value": 50, "operator": "<=", "limit": 100, "label": "stress"
+  }))
+  assert "PASS" in result
+
+
+def test_validate_engineering_constraint_fail():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.validate_engineering("constraint", {
+      "value": 150, "operator": "<=", "limit": 100, "label": "stress"
+  }))
+  assert "FAIL" in result
+  assert "VIOLATED" in result
+
+
+def test_validate_engineering_load_calc():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bending_moment", "w": 10, "L": 6
+  }))
+  assert "Bending moment" in result
+  assert "45.00" in result  # 10 * 6^2 / 8 = 45
+
+
 # === Test document tools ===
 
 def test_read_pdf_uses_exec():
