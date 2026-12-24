@@ -341,8 +341,20 @@ def test_read_only_blocks_bash_write():
   session = MockSession()
   shared = serve.SharedState(session)
   agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  result = run(agent.run_tool("bash", {"command": "echo test > /tmp/file"}))
-  assert "not allowed" in result
+  # Test various write attempts
+  write_commands = [
+      "rm /tmp/file",
+      "mv /tmp/a /tmp/b",
+      "cp /tmp/a /tmp/b",
+      "touch /tmp/file",
+      "mkdir /tmp/dir",
+      "python3 -c \"open('f','w').write('x')\"",
+      "echo test > /tmp/file",  # Redirect
+      "cat file.txt >> /tmp/out",  # Append redirect
+  ]
+  for cmd in write_commands:
+    result = run(agent.run_tool("bash", {"command": cmd}))
+    assert "not allowed" in result, f"Command '{cmd}' should be blocked, got: {result}"
 
 
 def test_read_only_allows_bash_read():
@@ -361,11 +373,11 @@ def test_view_image_returns_dict():
   shared = serve.SharedState(session)
   result = run(shared.view_image("test.png"))
   assert isinstance(result, dict)
-  assert "content" in result
-  assert len(result["content"]) == 2
-  assert result["content"][0]["type"] == "text"
-  assert result["content"][1]["type"] == "image_url"
-  assert "data:image/png;base64," in result["content"][1]["image_url"]["url"]
+  assert "_image_b64" in result
+  assert "mime" in result
+  assert "text" in result
+  assert result["mime"] == "image/png"
+  assert len(result["_image_b64"]) > 0
 
 
 def test_validate_engineering_unit_conversion():

@@ -651,20 +651,33 @@ class RoleAgent:
           if name in ("write_file", "edit_file"):
             return f"error: {name} is not allowed in this role"
           if name == "bash":
-            cmd = args.get("command", "")
-            # Block commands that write/modify files in read-only mode
-            write_patterns = [
-                r">\s*[^&]", r">>", r"\brm\b", r"\bmv\b", r"\bcp\b",
-                r"\btouch\b", r"\bmkdir\b", r"\btee\b", r"\bdd\b",
-                r"\bsed\s+-[ie]", r"\bchmod\b", r"\bchown\b",
+            cmd = args.get("command", "").strip()
+            # First check: block redirect operators and pipe-to-file
+            if re.search(r">\s*[^&]|>>", cmd):
+              return f"error: bash command with output redirection is not allowed in read-only mode"
+            # Allowlist of safe read-only bash commands for planner/verifier
+            safe_prefixes = [
+                "ls", "cat", "head", "tail", "less", "more", "file",
+                "stat", "wc", "grep", "find", "which", "echo",
+                "pwd", "tree", "du", "df", "md5sum", "sha256sum",
+                "python3 -c",
             ]
-            for pattern in write_patterns:
-                if re.search(pattern, cmd):
-                  return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode"
+            is_safe = any(cmd.startswith(p) or cmd == p for p in safe_prefixes)
+            if not is_safe:
+              return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode (allowlist)"
+            # Additional check: block python3 commands that write files
+            if cmd.startswith("python3"):
+              write_keywords = ["open(", "write", "save", "remove", "unlink", "mkdir", "touch", ".write("]
+              for kw in write_keywords:
+                if kw in cmd:
+                  return f"error: python3 command containing '{kw}' is not allowed in read-only mode"
         result = await handler(**args)
-        if isinstance(result, dict) and "content" in result:
-          # Image content result - return as-is for message formatting
+        if isinstance(result, dict) and "_image_b64" in result:
+          # Image marker - pass through for execute_call to handle
           return result
+        if isinstance(result, dict) and "content" in result:
+          # Legacy image content - convert to text
+          return json.dumps(result)[:500]
         return clip(result)
       if name in self.shared.mcp_tools:
         if self.read_only:
@@ -790,10 +803,21 @@ class RoleAgent:
               else args
           )
           call_id = call["id"] or f"call_{idx}"
-          # Handle dict results (image content) vs string results
+          # Handle image marker: return tool message + image user message
+          if isinstance(result, dict) and "_image_b64" in result:
+            tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result["text"]}
+            image_msg = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Image from {call['name']}:"},
+                    {"type": "image_url", "image_url": {"url": f"data:{result['mime']};base64,{result['_image_b64']}"}},
+                ],
+            }
+            return (tool_msg, image_msg)
+          # Legacy dict with content key
           if isinstance(result, dict) and "content" in result:
-            return {"role": "tool", "tool_call_id": call_id, "content": result["content"]}
-          return {"role": "tool", "tool_call_id": call_id, "content": result}
+            return ({"role": "tool", "tool_call_id": call_id, "content": result["content"]}, None)
+          return ({"role": "tool", "tool_call_id": call_id, "content": result}, None)
 
       tasks = [
           execute_call(call, args, len(self.messages) + i)
@@ -803,8 +827,12 @@ class RoleAgent:
       for i, (call, result) in enumerate(zip(reply.calls.values(), results)):
         if isinstance(result, Exception):
           call_id = call["id"] or f"call_{len(self.messages) + i}"
-          result = {"role": "tool", "tool_call_id": call_id, "content": f"error: {result}"}
-        self.messages.append(result)
+          self.messages.append({"role": "tool", "tool_call_id": call_id, "content": f"error: {result}"})
+          continue
+        tool_msg, image_msg = result
+        self.messages.append(tool_msg)
+        if image_msg:
+          self.messages.append(image_msg)
       if left is not None:
         # Append time annotation safely - handle both string and list content
         last_msg = self.messages[-1]
@@ -1054,14 +1082,13 @@ class SharedState:
     return f"error: {result.get('output', 'xlsx parsing failed')}"
 
   async def view_image(self, path: str, page: int = 1) -> dict | str:
-    """Returns image content for multimodal models.
+    """Loads an image for multimodal viewing.
 
-    Reads an image file or renders a PDF page, returning base64-encoded
-    image data in a format the model can process visually.
+    Returns a dict with '_image_b64', 'mime', and 'text' keys. The caller
+    (execute_call) converts this into a tool message + user image message.
 
     Returns:
-      Dict with 'content' list containing text and/or image_url parts,
-      or a text error message.
+      Dict with image data, or a text error message.
     """
     full_path = self.path(path)
     try:
@@ -1071,7 +1098,6 @@ class SharedState:
 
       if ".pdf" in full_path.lower() or "PDF" in file_info:
         # Render PDF page using PyMuPDF (fitz) in task container
-        # Uses sys.argv to avoid Python source injection
         script = (
             "import sys, base64; "
             "import fitz; "
@@ -1086,10 +1112,9 @@ class SharedState:
         b64 = result.get("output", "").strip()
         if b64 and result.get("exit_code") == 0:
           return {
-              "content": [
-                  {"type": "text", "text": f"Rendered PDF page {page} of {path} (150 DPI):"},
-                  {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-              ]
+              "_image_b64": b64,
+              "mime": "image/png",
+              "text": f"Rendered PDF page {page} of {path} (150 DPI). Image follows.",
           }
         return f"Could not render PDF page {page}. Error: {result.get('output', 'Unknown')}"
 
@@ -1109,10 +1134,9 @@ class SharedState:
 
       b64 = base64.b64encode(data).decode()
       return {
-          "content": [
-              {"type": "text", "text": f"Image: {path} ({mime}, {len(data)} bytes):"},
-              {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-          ]
+          "_image_b64": b64,
+          "mime": mime,
+          "text": f"Image: {path} ({mime}, {len(data)} bytes). Image follows.",
       }
     except Exception as exc:
       return f"error viewing image: {type(exc).__name__}: {exc}"
