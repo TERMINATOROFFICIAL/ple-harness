@@ -46,8 +46,7 @@ Three-role plan-verify loop:
 ### Validation
 | Tool | Description |
 |------|-------------|
-| `check_deliverables` | Verify files exist, non-empty, format-valid, and contain required content |
-| `validate_engineering` | Deterministic engineering calculations |
+| `check_deliverables` | Verify files exist, non-empty, and match expected format |
 | `validate_cad` | DXF/IFC geometry validation |
 | `verify_calc` | Safe AST-based expression evaluation (no arbitrary code execution) |
 
@@ -64,45 +63,23 @@ Three-role plan-verify loop:
 | `mcp_find` | Search MCP tools by intent (synonym-aware) |
 | `mcp_call` | Invoke MCP tools (handles text, images, resources) |
 
-## validate_engineering Calculations
-
-### Structural
-- Bending moment (simply supported, cantilever; UDL, point load)
-- Shear force (UDL, point load)
-- Deflection (simply supported, cantilever)
-- Stress (axial, bending)
-- Section modulus (rectangular, circular)
-
-### Civil
-- Settlement (Terzaghi)
-- Bearing capacity (Terzaghi approx)
-- Earthwork volume
-- Pipe flow (Manning's equation)
-
-### Electrical
-- Voltage drop (single-phase, three-phase)
-- Power (V*I, I²R, V²/R)
-- Cable ampacity check
-
-### Mechanical
-- Pressure drop (Darcy-Weisbach)
-- Flow rate (continuity)
-- Pump power
-- Heat transfer (Q = mcΔT)
-
 ## Reliability Features
 
 - **Streaming** with deadline-aware cutoff
 - **Parallel tool execution** (max 8 concurrent, semaphore-limited)
+- **Write dependency serialization** — same-file writes run sequentially
 - **Context compaction** with protected engineering facts and image-aware truncation
 - **Model-adaptive threshold** based on learned context window
-- **Emergency mode** for oversized unread results
+- **Emergency mode** for oversized unread results and image payloads
 - **Retry with backoff** (5s → 120s)
 - **Fail-closed verification** (empty/timeout ≠ PASS)
-- **Read-only enforcement** for planner/verifier (allowlist + operator blocking)
+- **Verifier integrity checking** — md5 checksums of all files are
+  snapshotted before verification and verified unchanged afterward;
+  any modification triggers an INTEGRITY_VIOLATION status
+- **MCP readOnlyHint enforcement** — only tools explicitly marked
+  read-only by the server are allowed in read-only roles
 - **Adaptive time budgeting** based on weighted task-complexity analysis
 - **MCP image passthrough** — images from MCP servers reach the model
-- **Semantic deliverable validation** — checks required content, not just existence
 
 ## Facts Ledger
 
@@ -129,8 +106,7 @@ The planner can register expected deliverables:
 ```json
 {
   "path": "out/report.md",
-  "format": "md",
-  "required_contents": "Must contain summary and calculations"
+  "format": "md"
 }
 ```
 
@@ -138,8 +114,9 @@ The verifier checks ALL registered deliverables, not just those the
 model mentions. Validation includes:
 - File existence and non-emptiness
 - Format integrity (PDF opens, Office files are valid ZIP, etc.)
-- **Semantic content check** — required keywords are searched in the
-  file text (for text formats) or extracted text (for PDF/DOCX/XLSX)
+
+Content correctness is assessed by the verifier model, not by
+keyword matching.
 
 ## Configuration
 
@@ -163,7 +140,7 @@ Google-sponsored model by updating `model_api` in `submission.yaml`.
 | `taskbridge.py` | Serve protocol implementation |
 | `requirements.txt` | Pinned dependencies (openai, websockets) |
 | `submission.yaml` | Model declaration and build configuration |
-| `tests/` | Unit test suite (71 tests) + integration tests (3 tests) |
+| `tests/` | Unit test suite (65 tests) + integration tests (3 tests) |
 | `experiments/` | Experiment tracking |
 
 ## Testing
