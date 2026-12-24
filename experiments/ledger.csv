@@ -1,0 +1,2 @@
+experiment_id,timestamp,git_commit,model,judge_model,configuration,hypothesis,changes,tasks_evaluated,mean_score,discipline_scores,completion_rate,failure_rate,average_runtime,total_tokens,estimated_cost,conclusion
+baseline,,,,,,Baseline: minimal sample harness,,,,,,,,,,
