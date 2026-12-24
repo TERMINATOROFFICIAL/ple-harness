@@ -1,48 +1,138 @@
-# ple-harness-v1: Enhanced tool-calling harness for PLE
+# PLE Harness — Plan-Verify Engineering Agent
 
-An upgraded version of the `minimal` starter harness with MCP support, advanced
-file tools, and context management. Built for the Physical-Engineering's Last
-Exam (PLE) competition.
+An advanced agent harness for the Physical-Engineering's Last Exam (PLE)
+competition. Built on the `minimal` starter with plan-verify architecture,
+comprehensive engineering tools, and reliability features.
 
-## Features
+## Architecture
 
-### Core Tools
-- **bash** — Run shell commands in the task container (with timeout control)
-- **read_file** — Read text files, with binary file detection
-- **write_file** — Create/overwrite files, with `append` support for large files
-- **edit_file** — Precise text replacement (requires unique match or `replace_all`)
+Three-role plan-verify loop:
 
-### MCP Support
-- **mcp_find** — Discover task-specific tools by name or description
-- **mcp_call** — Invoke MCP tools (documents, spreadsheets, email, CAD, etc.)
-- Automatic catalog of available MCP servers in the system prompt
+```
+┌──────────┐     ┌──────────┐     ┌──────────┐
+│ PLANNER  │────▶│  WORKER  │────▶│ VERIFIER │
+│(read-only)│     │(all tools)│     │(read-only)│
+└──────────┘     └──────────┘     └──────────┘
+      │                │                │
+      │                │                ▼
+      │                │         PASS? ──Yes──▶ Done
+      │                │                │
+      │                │                No
+      │                │                │
+      │                ◀── Fix gaps ────┘ (up to 2 rounds)
+      │
+      └──── Time budget: Plan 10%, Check 25% reserved ────┘
+```
 
-### Context Management
-- **Context compaction** — When the conversation exceeds `COMPACT_AT_TOKENS`
-  (default 120K), old tool results are truncated, then older turns are
-  summarized by the model into concise notes
-- **Intelligent truncation** — Tool results are middle-truncated at 20K chars
-  to preserve both beginning and end
-- **Unread result protection** — Compaction never truncates tool results the
-  model hasn't seen yet
+## Tools
 
-### Reliability
-- **Deadline awareness** — Wrap-up starts 4 minutes before task timeout
-- **Retry with backoff** — Transient errors (429, 5xx, timeouts) retried with
-  exponential backoff (5s → 120s)
-- **Context-full recovery** — On context-length errors, automatically compacts
-  and retries
-- **Token usage reporting** — All usage reported to the evaluator
-- ** Claude prompt caching** — Automatic cache markers for Claude models
+### Core
+| Tool | Description |
+|------|-------------|
+| `bash` | Run shell commands in task container (timeout-controlled) |
+| `read_file` | Read text files with binary detection |
+| `write_file` | Create/overwrite files with append support |
+| `edit_file` | Precise text replacement |
 
-### Engineering Workflow
-The system prompt guides the model to:
-- Read the full task and explore files before acting
-- Compute with code (python3), not by hand
-- Write deliverables early, then improve
-- Produce real binary formats (docx, xlsx, pdf) via code
-- Verify deliverables before finishing
-- Provide a clear final summary with file paths
+### Documents
+| Tool | Description |
+|------|-------------|
+| `read_pdf` | Extract text from PDF (via pypdf in task container) |
+| `read_docx` | Extract paragraphs/tables from Word docs |
+| `read_xlsx` | Extract formulas + computed values from Excel |
+| `view_image` | Load images/PDF pages for multimodal models |
+| `read_image_ocr` | OCR scanned images/PDFs (Tesseract) |
+
+### Validation
+| Tool | Description |
+|------|-------------|
+| `check_deliverables` | Verify files exist, non-empty, readable |
+| `validate_engineering` | Deterministic engineering calculations |
+| `validate_cad` | DXF/IFC geometry validation |
+| `verify_calc` | Evaluate Python expressions for recalculation |
+
+### Engineering
+| Tool | Description |
+|------|-------------|
+| `facts_ledger` | Record/retrieve facts with provenance |
+| `register_deliverable` | Register expected deliverables in checklist |
+
+### MCP
+| Tool | Description |
+|------|-------------|
+| Direct exposure | Small catalogs exposed as native functions |
+| `mcp_find` | Search MCP tools by intent (synonym-aware) |
+| `mcp_call` | Invoke MCP tools |
+
+## validate_engineering Calculations
+
+### Structural
+- Bending moment (simply supported, cantilever; UDL, point load)
+- Shear force (UDL, point load)
+- Deflection (simply supported, cantilever)
+- Stress (axial, bending)
+- Section modulus (rectangular, circular)
+
+### Civil
+- Settlement (Terzaghi)
+- Bearing capacity (Terzaghi approx)
+- Earthwork volume
+- Pipe flow (Manning's equation)
+
+### Electrical
+- Voltage drop (single-phase, three-phase)
+- Power (V*I, I²R, V²/R)
+- Cable ampacity check
+
+### Mechanical
+- Pressure drop (Darcy-Weisbach)
+- Flow rate (continuity)
+- Pump power
+- Heat transfer (Q = mcΔT)
+
+## Reliability Features
+
+- **Streaming** with deadline-aware cutoff
+- **Parallel tool execution** (max 8 concurrent, semaphore-limited)
+- **Context compaction** with protected engineering facts
+- **Model-adaptive threshold** based on learned context window
+- **Emergency mode** for oversized unread results
+- **Retry with backoff** (5s → 120s)
+- **Fail-closed verification** (empty/timeout ≠ PASS)
+- **Read-only enforcement** for planner/verifier (allowlist)
+
+## Facts Ledger
+
+Structured engineering facts with provenance:
+
+```json
+{
+  "category": "measurement",
+  "fact": "beam depth = 450mm",
+  "source_file": "project/S-201.dxf",
+  "page": "S-201",
+  "confidence": "high",
+  "fact_type": "input",
+  "status": "unverified"
+}
+```
+
+Facts are preserved across context compaction and included in summaries.
+
+## Deliverables Checklist
+
+The planner can register expected deliverables:
+
+```json
+{
+  "path": "out/report.md",
+  "format": "md",
+  "required_contents": "Must contain summary and calculations"
+}
+```
+
+The verifier checks ALL registered deliverables, not just those the
+model mentions.
 
 ## Configuration
 
@@ -50,18 +140,33 @@ The system prompt guides the model to:
 |----------|---------|-------------|
 | `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call |
 | `COMPACT_AT_TOKENS` | `120000` | Prompt token threshold for compaction |
-| `REASONING_EFFORT` | `max`/`high` | Reasoning level (auto-detected per model) |
+| `REASONING_EFFORT` | `max`/`high` | Reasoning level (auto-detected) |
+
+## Model
+
+Configured for `google-cloud/gemini-3.8-flash`. Can be switched to any
+Google-sponsored model by updating `model_api` in `submission.yaml`.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `serve.py` | Agent loop, tools, MCP, context management |
+| `harness.py` | Entry point alias |
 | `taskbridge.py` | Serve protocol implementation |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
+| `requirements.txt` | Pinned dependencies (openai, websockets) |
 | `submission.yaml` | Model declaration and build configuration |
+| `tests/` | Unit test suite (53 tests) |
+| `experiments/` | Experiment tracking |
 
-## Model
+## Testing
 
-Configured for `google-cloud/gemini-3.8-flash`. Can be switched to any
-Google-sponsored model by updating `model_api` in `submission.yaml`.
+```bash
+python -m pytest tests/ -v
+# Or:
+python tests/test_harness.py
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
