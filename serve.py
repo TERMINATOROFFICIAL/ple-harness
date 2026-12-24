@@ -266,6 +266,23 @@ DOC_TOOLS = [
             "description": "Check-specific parameters (see tool description for details)",
         },
     ),
+    tool(
+        "facts_ledger",
+        "Record or retrieve engineering facts. Use 'add' to record a fact, 'get' to retrieve all facts, 'clear' to clear the ledger. Facts are preserved across context compaction.",
+        ["action"],
+        action={
+            "type": "string",
+            "description": "Action: 'add', 'get', or 'clear'",
+        },
+        category={
+            "type": "string",
+            "description": "Category: 'measurement', 'constraint', 'assumption', 'finding', 'calculation' (required for 'add')",
+        },
+        fact={
+            "type": "string",
+            "description": "The fact to record (required for 'add', e.g., 'beam depth = 450mm')",
+        },
+    ),
 ]
 
 
@@ -515,10 +532,22 @@ class RoleAgent:
     if cut < 10:
       return bool(cuts)
     try:
-      notes_reply = await self.stream_completion(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
-          tool_choice="none",
-      )
+      # Build summary prompt with facts ledger included
+      facts_text = ""
+      if self.shared.facts_ledger:
+        facts_text = "\n\n=== RECORDED ENGINEERING FACTS (preserve these exactly) ===\n"
+        by_cat: dict[str, list[str]] = {}
+        for f in self.shared.facts_ledger:
+          by_cat.setdefault(f["category"], []).append(f["fact"])
+        for cat, facts in by_cat.items():
+          facts_text += f"\n[{cat.upper()}]\n"
+          for fact in facts:
+            facts_text += f"  - {fact}\n"
+      summary_input = self.messages[:cut] + [{
+          "role": "user",
+          "content": SUMMARY_PROMPT + facts_text,
+      }]
+      notes_reply = await self.stream_completion(summary_input, tool_choice="none")
     except Exception as exc:
       await self.session.log(f"context: notes failed ({str(exc)[:200]})")
       return bool(cuts)
@@ -564,6 +593,7 @@ class RoleAgent:
           "view_image": self.shared.view_image,
           "read_image_ocr": self.shared.read_image_ocr,
           "validate_engineering": self.shared.validate_engineering,
+          "facts_ledger": self.shared.facts_ledger_tool,
       }.get(name)
       if handler:
         if self.read_only:
@@ -739,6 +769,45 @@ class SharedState:
     self.mcp_servers: dict[str, taskbridge.MCPClient] = {}
     self.context_window = None
     self.prompt_tokens = 0
+    self.facts_ledger: list[dict] = []  # Structured engineering facts
+
+  async def facts_ledger_tool(self, action: str, category: str = "", fact: str = "") -> str:
+    """Records or retrieves engineering facts.
+
+    Args:
+      action: 'add', 'get', or 'clear'
+      category: Fact category (measurement, constraint, assumption, finding, calculation)
+      fact: The fact to record
+
+    Returns:
+      Confirmation or the facts list
+    """
+    if action == "add":
+      if not category or not fact:
+        return "error: category and fact are required for 'add'"
+      self.facts_ledger.append({
+          "category": category,
+          "fact": fact,
+          "timestamp": len(self.facts_ledger),
+      })
+      return f"Recorded [{category}]: {fact} (total: {len(self.facts_ledger)} facts)"
+    elif action == "get":
+      if not self.facts_ledger:
+        return "Facts ledger is empty."
+      lines = ["=== Engineering Facts Ledger ==="]
+      by_cat: dict[str, list[str]] = {}
+      for f in self.facts_ledger:
+        by_cat.setdefault(f["category"], []).append(f["fact"])
+      for cat, facts in by_cat.items():
+        lines.append(f"\n[{cat.upper()}]")
+        for fact in facts:
+          lines.append(f"  - {fact}")
+      return "\n".join(lines)
+    elif action == "clear":
+      count = len(self.facts_ledger)
+      self.facts_ledger.clear()
+      return f"Cleared {count} facts from ledger."
+    return f"error: unknown action '{action}'. Use 'add', 'get', or 'clear'."
 
   async def connect_mcp(self) -> str:
     """Connects to MCP servers. Returns system-prompt section."""

@@ -416,6 +416,32 @@ def test_validate_engineering_load_calc():
   assert "45.00" in result  # 10 * 6^2 / 8 = 45
 
 
+def test_facts_ledger_add_and_get():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Add facts
+  result = run(shared.facts_ledger_tool("add", "measurement", "beam depth = 450mm"))
+  assert "Recorded" in result
+  result = run(shared.facts_ledger_tool("add", "constraint", "max deflection = 20mm"))
+  assert "Recorded" in result
+  # Get facts
+  result = run(shared.facts_ledger_tool("get"))
+  assert "MEASUREMENT" in result
+  assert "beam depth = 450mm" in result
+  assert "CONSTRAINT" in result
+  assert "max deflection = 20mm" in result
+
+
+def test_facts_ledger_clear():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  run(shared.facts_ledger_tool("add", "finding", "soil type = clay"))
+  result = run(shared.facts_ledger_tool("clear"))
+  assert "Cleared 1 facts" in result
+  result = run(shared.facts_ledger_tool("get"))
+  assert "empty" in result.lower()
+
+
 # === Test document tools ===
 
 def test_read_pdf_uses_exec():
