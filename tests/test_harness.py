@@ -592,6 +592,47 @@ def test_verify_deliverables_with_checklist():
   assert "SOME DELIVERABLES FAILED" in result
 
 
+def test_find_mcp_scoring():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Add mock MCP tools
+  class MockClient:
+    pass
+  shared.mcp_tools = {
+      "docs__search_documents": (MockClient(), {
+          "name": "search_documents",
+          "description": "Search for documents by name or content",
+          "inputSchema": {"type": "object"},
+      }),
+      "mail__send_email": (MockClient(), {
+          "name": "send_email",
+          "description": "Send an email message",
+          "inputSchema": {"type": "object"},
+      }),
+      "excel__read_sheet": (MockClient(), {
+          "name": "read_sheet",
+          "description": "Read data from an Excel spreadsheet",
+          "inputSchema": {"type": "object"},
+      }),
+  }
+  # Test exact match
+  result = shared.find_mcp("docs__search_documents")
+  assert "search_documents" in result
+  # Test synonym: "email" should find send_email
+  result = shared.find_mcp("email")
+  assert "send_email" in result or "mail" in result
+  # Test synonym: "spreadsheet" should find read_sheet
+  result = shared.find_mcp("spreadsheet")
+  assert "read_sheet" in result or "excel" in result
+
+
+def test_validate_cad_unsupported():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.validate_cad("test.txt"))
+  assert "unsupported" in result.lower() or "error" in result.lower()
+
+
 def test_deadline_annotation_handles_list_content():
   """Test that deadline annotation doesn't corrupt list-based content."""
   session = MockSession()

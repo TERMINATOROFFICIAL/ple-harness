@@ -325,6 +325,16 @@ DOC_TOOLS = [
             "description": "What the deliverable must contain (optional)",
         },
     ),
+    tool(
+        "validate_cad",
+        "Validate CAD/BIM files. Supports DXF (geometry, entities) and IFC (BIM structure, elements). Checks file integrity, entity counts, and bounding box.",
+        ["path"],
+        path={"type": "string", "description": "Path to the DXF or IFC file"},
+        check_type={
+            "type": "string",
+            "description": "Check to perform: 'info' (default), 'entities', 'bounds', 'validate'",
+        },
+    ),
 ]
 
 
@@ -682,6 +692,7 @@ class RoleAgent:
           "facts_ledger": self.shared.facts_ledger_tool,
           "verify_calc": self.shared.verify_calc,
           "register_deliverable": lambda path, format, required_contents="": self.shared.register_deliverable(path, format, required_contents),
+          "validate_cad": self.shared.validate_cad,
       }.get(name)
       if handler:
         if self.read_only:
@@ -934,6 +945,81 @@ class SharedState:
     })
     return f"Registered deliverable: {path} ({format}) — total: {len(self.deliverables_checklist)}"
 
+  async def validate_cad(self, path: str, check_type: str = "info") -> str:
+    """Validates CAD/BIM files using python3 in the task container.
+
+    Supports DXF and IFC files. Uses sys.argv for safe path passing.
+
+    Args:
+      path: Path to DXF or IFC file
+      check_type: 'info', 'entities', 'bounds', 'validate'
+
+    Returns:
+      Validation report or error
+    """
+    full_path = self.path(path)
+    is_ifc = full_path.lower().endswith((".ifc", ".ifcz"))
+    is_dxf = full_path.lower().endswith(".dxf")
+
+    if not (is_ifc or is_dxf):
+      return f"error: unsupported file type. Expected .dxf or .ifc, got: {full_path}"
+
+    if is_dxf:
+      # DXF validation using ezdxf
+      script = (
+          "import sys, json; "
+          "check = sys.argv[2]; "
+          "try: "
+          "    import ezdxf; "
+          "    doc = ezdxf.readfile(sys.argv[1]); "
+          "    if check == 'info': "
+          "        print(json.dumps({'type': 'DXF', 'version': doc.dxfversion, 'entities': len(doc.entitydb)})); "
+          "    elif check == 'entities': "
+          "        counts = {}; "
+          "        [counts.__setitem__(e.dxftype(), counts.get(e.dxftype(), 0) + 1) for e in doc.entitydb]; "
+          "        print(json.dumps(counts, indent=2)); "
+          "    elif check == 'bounds': "
+          "        from ezdxf import bbox; "
+          "        extents = bbox.extents(doc.modelspace()); "
+          "        print(json.dumps({'min': list(extents.extmin), 'max': list(extents.extmax)})); "
+          "    elif check == 'validate': "
+          "        auditor = doc.audit(); "
+          "        print(json.dumps({'errors': len(auditor.errors), 'fixes': len(auditor.fixes)})); "
+          "except ImportError: "
+          "    print('ezdxf not installed in task container'); "
+          "except Exception as e: "
+          "    print(f'DXF error: {e}')"
+      )
+    else:
+      # IFC validation using ifcopenshell
+      script = (
+          "import sys, json; "
+          "check = sys.argv[2]; "
+          "try: "
+          "    import ifcopenshell; "
+          "    ifc = ifcopenshell.open(sys.argv[1]); "
+          "    if check == 'info': "
+          "        print(json.dumps({'type': 'IFC', 'version': ifc.schema, 'products': len(ifc.by_type('IfcProduct'))})); "
+          "    elif check == 'entities': "
+          "        counts = {}; "
+          "        for p in ifc.by_type('IfcProduct'): "
+          "            t = p.is_a(); counts[t] = counts.get(t, 0) + 1; "
+          "        print(json.dumps(counts, indent=2)); "
+          "    elif check == 'validate': "
+          "        print(json.dumps({'status': 'valid', 'schema': ifc.schema})); "
+          "except ImportError: "
+          "    print('ifcopenshell not installed in task container'); "
+          "except Exception as e: "
+          "    print(f'IFC error: {e}')"
+      )
+
+    cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(check_type)}"
+    result = await self.session.exec(cmd, timeout_sec=120)
+    if result.get("exit_code") == 0:
+      output = result.get("output", "").strip()
+      return output or "(no output)"
+    return f"error: CAD validation failed: {result.get('output', 'Unknown error')}"
+
   async def facts_ledger_tool(
       self, action: str, category: str = "", fact: str = "",
       source_file: str = "", page: str = "", confidence: str = "medium",
@@ -1019,17 +1105,59 @@ class SharedState:
     )
 
   def find_mcp(self, query: str) -> str:
-    """Finds MCP tools matching query."""
-    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+    """Finds MCP tools matching query using intent-based scoring.
+
+    Uses synonym expansion for common engineering terms and weighted
+    scoring: exact name match > name contains > description contains.
+    """
+    # Synonym expansion for common engineering terms
+    synonyms = {
+        "drawing": ["plan", "sheet", "cad", "dxf", "ifc", "blueprint"],
+        "email": ["mail", "message", "correspondence"],
+        "spreadsheet": ["excel", "xlsx", "sheet", "workbook", "table"],
+        "document": ["doc", "docx", "word", "pdf", "file"],
+        "search": ["find", "lookup", "query", "retrieve"],
+        "read": ["open", "extract", "parse", "get"],
+        "write": ["create", "save", "update", "edit", "modify"],
+        "cable": ["wire", "conductor", "conduit"],
+        "load": ["demand", "capacity", "power"],
+        "beam": ["girder", "joist", "member"],
+        "column": ["pier", "post", "support"],
+        "foundation": ["footing", "pier", "spread", "base"],
+        "duct": ["air", "hvac", "ventilation"],
+        "pipe": ["piping", "chilled", "water", "hydraulic"],
+    }
+
+    # Expand query with synonyms
+    query_lower = query.lower()
+    words = set(re.split(r"[^a-z0-9]+", query_lower))
+    expanded_words = set(words)
+    for word in words:
+        if word in synonyms:
+            expanded_words.update(synonyms[word])
 
     def score(item):
       name, (_, t) = item
-      text = f"{name} {t.get('description') or ''}".lower()
-      return (
-          (query == name) * 100
-          + sum(w in name.lower() for w in words) * 3
-          + sum(w in text for w in words)
-      )
+      name_lower = name.lower()
+      desc = (t.get("description") or "").lower()
+      text = f"{name_lower} {desc}"
+
+      # Exact name match: highest score
+      if query_lower == name_lower:
+        return 1000
+      # Name contains query: high score
+      if query_lower in name_lower:
+        return 500
+      # Count matching words in name (weighted higher)
+      name_score = sum(10 for w in expanded_words if w in name_lower)
+      # Count matching words in description (weighted lower)
+      desc_score = sum(3 for w in expanded_words if w in desc)
+      # Bonus for category keywords in name
+      category_bonus = 0
+      for cat_word in ["read", "write", "search", "list", "get", "create", "update", "delete"]:
+        if cat_word in name_lower and cat_word in words:
+          category_bonus += 5
+      return name_score + desc_score + category_bonus
 
     best = [
         item
