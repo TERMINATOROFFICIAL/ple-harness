@@ -332,9 +332,23 @@ def test_check_deliverables_tool():
 def test_read_only_blocks_mcp_call():
   session = MockSession()
   shared = serve.SharedState(session)
+  # Add a mutating MCP tool
+  class MockClient:
+    pass
+  shared.mcp_tools = {
+      "mail__send_email": (MockClient(), {
+          "name": "send_email",
+          "description": "Send an email message",
+          "inputSchema": {"type": "object"},
+      }),
+  }
   agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  result = run(agent.run_tool("mcp_call", {"tool": "some_tool", "arguments": {}}))
-  assert "not allowed" in result
+  # Mutating MCP tool should be blocked
+  result = run(agent.run_tool("mcp_call", {"tool": "mail__send_email", "arguments": {}}))
+  assert "not read-only" in result or "not allowed" in result
+  # Direct mutating MCP tool should also be blocked
+  result = run(agent.run_tool("mail__send_email", {}))
+  assert "not read-only" in result or "not allowed" in result
 
 
 def test_read_only_blocks_bash_write():
@@ -812,6 +826,35 @@ def test_read_only_blocks_shared_state_mutation():
   assert "not allowed" not in result
   # register_deliverable should be blocked
   result = run(agent.run_tool("register_deliverable", {"path": "test.md", "format": "md"}))
+  assert "not allowed" in result
+
+
+def test_verify_calc_resource_limits():
+  """Tests that verify_calc has resource limits."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Huge exponent should be rejected
+  result = run(shared.verify_calc("2 ** 99999"))
+  assert "Error" in result
+  assert "exponent" in result.lower() or "too large" in result.lower()
+  # Huge number should be rejected
+  result = run(shared.verify_calc("999999999999999999999999"))
+  assert "Error" in result
+  # Very long expression should be rejected
+  long_expr = "1 + " * 500 + "1"
+  result = run(shared.verify_calc(long_expr))
+  assert "Error" in result
+  assert "too long" in result.lower() or "Error" in result
+
+
+def test_read_only_blocks_python():
+  """Tests that python is completely blocked in read-only mode."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  result = run(agent.run_tool("bash", {"command": "python3 -c 'print(1)'"}))
+  assert "not allowed" in result
+  result = run(agent.run_tool("bash", {"command": "python -c 'print(1)'"}))
   assert "not allowed" in result
 
 

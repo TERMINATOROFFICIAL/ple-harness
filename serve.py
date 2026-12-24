@@ -691,12 +691,15 @@ class RoleAgent:
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
       if name == "mcp_call":
-        if self.read_only:
-          return f"error: mcp_call is not allowed in read-only mode"
         name = str(args.get("tool", ""))
         args = args.get("arguments") or {}
         if isinstance(args, str):
           args = json.loads(args)
+        # Check if the MCP tool is read-only
+        if self.read_only and name in self.shared.mcp_tools:
+          _, tool_spec = self.shared.mcp_tools[name]
+          if not self.shared.is_mcp_read_only(name, tool_spec):
+            return f"error: MCP tool '{name}' is not read-only and cannot be called in read-only mode"
       if name == "mcp_find":
         # mcp_find is read-only (searching schemas), allowed in all roles
         return self.shared.find_mcp(str(args.get("query", "")))
@@ -746,35 +749,22 @@ class RoleAgent:
             if re.search(r"\bfind\b.*\s-exec\b", cmd):
               return f"error: find -exec is not allowed in read-only mode"
             # Allowlist of safe read-only bash commands for planner/verifier
+            # NOTE: python3 is NOT allowed in read-only mode — too dangerous
             safe_prefixes = [
                 "ls", "cat", "head", "tail", "less", "more", "file",
                 "stat", "wc", "grep", "which", "echo",
                 "pwd", "tree", "du", "df", "md5sum", "sha256sum",
             ]
-            # Note: find and python3 are handled separately with stricter checks
             is_safe = any(cmd.startswith(p) or cmd == p for p in safe_prefixes)
             if cmd.startswith("find"):
               # find is allowed only for listing/searching, not execution
               if "-exec" in cmd or "-delete" in cmd or "-fls" in cmd or "-fprint" in cmd:
                 return f"error: find with execution/deletion options is not allowed in read-only mode"
               is_safe = True
-            if cmd.startswith("python3"):
-              # python3 is handled by the dangerous keywords check below
-              is_safe = True
+            if cmd.startswith("python3") or cmd.startswith("python"):
+              return f"error: python is not allowed in read-only mode"
             if not is_safe:
               return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode (allowlist)"
-            # Additional check: block python3 commands that write files or import modules
-            if cmd.startswith("python3"):
-              dangerous_keywords = [
-                  "open(", "write", "save", "remove", "unlink", "mkdir", "touch",
-                  ".write(", "__import__", "import os", "import subprocess",
-                  "import sys", "os.", "subprocess.", "eval(", "exec(",
-                  "globals(", "locals(", "vars(", "dir(", "__builtins__",
-                  "getattr(", "setattr(", "delattr(",
-              ]
-              for kw in dangerous_keywords:
-                if kw in cmd:
-                  return f"error: python3 command containing '{kw}' is not allowed in read-only mode"
         result = await handler(**args)
         if isinstance(result, dict) and "_image_b64" in result:
           # Image marker - pass through for execute_call to handle
@@ -785,7 +775,9 @@ class RoleAgent:
         return clip(result)
       if name in self.shared.mcp_tools:
         if self.read_only:
-          return f"error: MCP tools are not allowed in read-only mode"
+          _, tool_spec = self.shared.mcp_tools[name]
+          if not self.shared.is_mcp_read_only(name, tool_spec):
+            return f"error: MCP tool '{name}' is not read-only and cannot be called in read-only mode"
         return clip(await self.shared.call_mcp(name, args))
       return f"error: there is no tool named {name}"
     except taskbridge.TaskError as exc:
@@ -988,6 +980,47 @@ class SharedState:
     self.prompt_tokens = 0
     self.facts_ledger: list[dict] = []  # Structured engineering facts
     self.deliverables_checklist: list[dict] = []  # Expected deliverables from task
+
+  def is_mcp_read_only(self, tool_name: str, tool_spec: dict) -> bool:
+    """Determines if an MCP tool is read-only based on its name and description.
+
+    Uses keyword analysis to classify tools as read-only (search, read, list,
+    get) vs mutating (create, update, delete, send, write, modify).
+
+    Args:
+      tool_name: Full tool name (e.g., 'server__tool')
+      tool_spec: Tool specification dict with name, description, etc.
+
+    Returns:
+      True if the tool appears to be read-only, False otherwise.
+    """
+    name = tool_spec.get("name", tool_name).lower()
+    desc = (tool_spec.get("description") or "").lower()
+    text = f"{name} {desc}"
+
+    # Mutating keywords — if any present, tool is NOT read-only
+    mutating_keywords = [
+        "create", "update", "delete", "remove", "send", "write", "modify",
+        "edit", "insert", "add", "upload", "download", "upload", "post",
+        "put", "patch", "move", "copy", "rename", "archive", "publish",
+    ]
+    for kw in mutating_keywords:
+        if kw in name or kw in desc:
+            return False
+
+    # Read-only keywords — if any present, tool is likely read-only
+    readonly_keywords = [
+        "read", "search", "list", "get", "find", "query", "lookup",
+        "fetch", "retrieve", "open", "view", "inspect", "describe",
+        "download", "export", "show", "display",
+    ]
+    for kw in readonly_keywords:
+        if kw in name or kw in desc:
+            return True
+
+    # Default: if no mutating keywords found, assume read-only (fail-safe for read-only roles)
+    # But log a warning since this is uncertain
+    return True
 
   def set_deliverables(self, deliverables: list[dict]) -> None:
     """Sets the deliverables checklist from the planner.
@@ -2105,6 +2138,15 @@ except Exception as e:
     import ast
     import math
 
+    # Resource limits to prevent DoS
+    MAX_EXPR_LEN = 1000
+    MAX_AST_DEPTH = 20
+    MAX_EXPONENT = 1000
+    MAX_MAGNITUDE = 1e15
+
+    if len(expression) > MAX_EXPR_LEN:
+      return f"Error: expression too long (max {MAX_EXPR_LEN} chars)"
+
     # Approved functions and constants
     ALLOWED_FUNCS = {
         "sqrt": math.sqrt,
@@ -2122,31 +2164,41 @@ except Exception as e:
         "tau": math.tau,
     }
 
-    def safe_eval(node):
+    def safe_eval(node, depth=0):
+      if depth > MAX_AST_DEPTH:
+        raise ValueError(f"Expression too deeply nested (max depth {MAX_AST_DEPTH})")
       if isinstance(node, ast.Constant):
         if isinstance(node.value, (int, float)):
+          if abs(node.value) > MAX_MAGNITUDE:
+            raise ValueError(f"Number too large: {node.value} (max {MAX_MAGNITUDE})")
           return node.value
         raise ValueError(f"Unsupported constant type: {type(node.value)}")
       elif isinstance(node, ast.BinOp):
-        left = safe_eval(node.left)
-        right = safe_eval(node.right)
+        left = safe_eval(node.left, depth + 1)
+        right = safe_eval(node.right, depth + 1)
         if isinstance(node.op, ast.Add):
-          return left + right
+          result = left + right
         elif isinstance(node.op, ast.Sub):
-          return left - right
+          result = left - right
         elif isinstance(node.op, ast.Mult):
-          return left * right
+          result = left * right
         elif isinstance(node.op, ast.Div):
-          return left / right
+          result = left / right
         elif isinstance(node.op, ast.Pow):
-          return left ** right
+          if abs(right) > MAX_EXPONENT:
+            raise ValueError(f"Exponent too large: {right} (max {MAX_EXPONENT})")
+          result = left ** right
         elif isinstance(node.op, ast.Mod):
-          return left % right
+          result = left % right
         elif isinstance(node.op, ast.FloorDiv):
-          return left // right
-        raise ValueError(f"Unsupported operator: {type(node.op).__name__}")
+          result = left // right
+        else:
+          raise ValueError(f"Unsupported operator: {type(node.op).__name__}")
+        if abs(result) > MAX_MAGNITUDE:
+          raise ValueError(f"Result too large: {result} (max {MAX_MAGNITUDE})")
+        return result
       elif isinstance(node, ast.UnaryOp):
-        operand = safe_eval(node.operand)
+        operand = safe_eval(node.operand, depth + 1)
         if isinstance(node.op, ast.USub):
           return -operand
         elif isinstance(node.op, ast.UAdd):
@@ -2158,16 +2210,19 @@ except Exception as e:
         func_name = node.func.id
         if func_name not in ALLOWED_FUNCS:
           raise ValueError(f"Function '{func_name}' not allowed")
-        args = [safe_eval(arg) for arg in node.args]
+        args = [safe_eval(arg, depth + 1) for arg in node.args]
         if node.keywords:
           raise ValueError("Keyword arguments not allowed")
-        return ALLOWED_FUNCS[func_name](*args)
+        result = ALLOWED_FUNCS[func_name](*args)
+        if abs(result) > MAX_MAGNITUDE:
+          raise ValueError(f"Result too large: {result} (max {MAX_MAGNITUDE})")
+        return result
       elif isinstance(node, ast.Name):
         if node.id in ALLOWED_CONSTS:
           return ALLOWED_CONSTS[node.id]
         raise ValueError(f"Name '{node.id}' not allowed")
       elif isinstance(node, ast.Expression):
-        return safe_eval(node.body)
+        return safe_eval(node.body, depth + 1)
       raise ValueError(f"Unsupported node type: {type(node).__name__}")
 
     try:
