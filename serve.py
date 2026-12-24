@@ -255,7 +255,7 @@ DOC_TOOLS = [
     ),
     tool(
         "validate_engineering",
-        "Perform deterministic engineering validation checks. Supports unit conversion verification, calculation sanity checks, and constraint validation.",
+        "Perform deterministic engineering validation checks across all four disciplines. Supports: unit_conversion, sanity_check, constraint, and load_calc (structural: bending_moment/shear_force/deflection/stress/section_modulus; civil: settlement/bearing_capacity/earthwork/pipe_flow; electrical: voltage_drop/power/cable_ampacity; mechanical: pressure_drop/flow_rate/pump_power/heat_transfer).",
         ["check_type", "values"],
         check_type={
             "type": "string",
@@ -263,7 +263,7 @@ DOC_TOOLS = [
         },
         values={
             "type": "object",
-            "description": "Check-specific parameters (see tool description for details)",
+            "description": "Check-specific parameters. For load_calc, include 'calc' (calculation type) and 'discipline' (structural/civil/electrical/mechanical).",
         },
     ),
     tool(
@@ -1260,35 +1260,269 @@ class SharedState:
         return f"FAIL: {label} = {v} {operator} {lim} (constraint VIOLATED)"
 
       elif check_type == "load_calc":
-        # Calculate common structural loads
+        # Comprehensive engineering calculations across all disciplines
         calc_type = values.get("calc", "")
+        discipline = values.get("discipline", "")
+
+        # ===== STRUCTURAL ENGINEERING =====
         if calc_type == "bending_moment":
-          # M = w*L^2/8 for simply supported beam with UDL
-          w = values.get("w")  # load in kN/m
-          L = values.get("L")  # span in m
-          if w is None or L is None:
-            return "error: w (kN/m) and L (m) are required"
-          M = float(w) * float(L) ** 2 / 8
-          return f"Bending moment: M = {M:.2f} kN·m (w={w} kN/m, L={L} m, simply supported UDL)"
+          support = values.get("support", "simply_supported")
+          load_type = values.get("load_type", "udl")  # udl, point
+          if load_type == "udl":
+            w = values.get("w")  # kN/m
+            L = values.get("L")  # m
+            if w is None or L is None:
+              return "error: w (kN/m) and L (m) are required for UDL"
+            w, L = float(w), float(L)
+            if support == "simply_supported":
+              M = w * L ** 2 / 8
+              return f"Bending moment (SS beam, UDL): M = {M:.2f} kN·m (w={w}, L={L})"
+            elif support == "cantilever":
+              M = w * L ** 2 / 2
+              return f"Bending moment (cantilever, UDL): M = {M:.2f} kN·m (w={w}, L={L})"
+          elif load_type == "point":
+            P = values.get("P")  # kN
+            L = values.get("L")
+            a = values.get("a", L / 2 if L else 1)  # distance from left support
+            if P is None or L is None:
+              return "error: P (kN) and L (m) are required for point load"
+            P, L, a = float(P), float(L), float(a)
+            if support == "simply_supported":
+              M = P * a * (L - a) / L
+              return f"Bending moment (SS beam, point load): M = {M:.2f} kN·m (P={P}, L={L}, a={a})"
+          return f"error: unsupported combination support={support}, load_type={load_type}"
+
         elif calc_type == "shear_force":
-          # V = w*L/2 for simply supported beam with UDL
-          w = values.get("w")
-          L = values.get("L")
-          if w is None or L is None:
-            return "error: w (kN/m) and L (m) are required"
-          V = float(w) * float(L) / 2
-          return f"Shear force: V = {V:.2f} kN (w={w} kN/m, L={L} m, simply supported UDL)"
+          load_type = values.get("load_type", "udl")
+          if load_type == "udl":
+            w = values.get("w")
+            L = values.get("L")
+            if w is None or L is None:
+              return "error: w (kN/m) and L (m) are required"
+            w, L = float(w), float(L)
+            V = w * L / 2
+            return f"Shear force (SS beam, UDL): V = {V:.2f} kN (w={w}, L={L})"
+          elif load_type == "point":
+            P = values.get("P")
+            L = values.get("L")
+            a = values.get("a", L / 2 if L else 1)
+            if P is None or L is None:
+              return "error: P and L are required"
+            P, L, a = float(P), float(L), float(a)
+            V_left = P * (L - a) / L
+            V_right = P * a / L
+            return f"Shear force (SS beam, point load): V_left={V_left:.2f} kN, V_right={V_right:.2f} kN"
+
         elif calc_type == "deflection":
-          # delta = 5*w*L^4/(384*E*I) for simply supported beam
           w = values.get("w")
           L = values.get("L")
-          E = values.get("E")  # Young's modulus in kN/m^2
-          I = values.get("I")  # moment of inertia in m^4
+          E = values.get("E")  # kN/m^2
+          I = values.get("I")  # m^4
+          support = values.get("support", "simply_supported")
           if None in (w, L, E, I):
             return "error: w, L, E, I are required"
-          delta = 5 * float(w) * float(L) ** 4 / (384 * float(E) * float(I))
-          return f"Deflection: delta = {delta*1000:.2f} mm (5wL^4/384EI)"
-        return f"error: unknown load_calc type '{calc_type}'"
+          w, L, E, I = float(w), float(L), float(E), float(I)
+          if support == "simply_supported":
+            delta = 5 * w * L ** 4 / (384 * E * I)
+            return f"Deflection (SS beam, UDL): δ = {delta*1000:.2f} mm"
+          elif support == "cantilever":
+            delta = w * L ** 4 / (8 * E * I)
+            return f"Deflection (cantilever, UDL): δ = {delta*1000:.2f} mm"
+
+        elif calc_type == "stress":
+          # Normal stress: σ = P/A or σ = M*y/I
+          calc = values.get("stress_type", "axial")
+          if calc == "axial":
+            P = values.get("P")  # kN
+            A = values.get("A")  # m^2
+            if P is None or A is None:
+              return "error: P (kN) and A (m^2) are required"
+            sigma = float(P) * 1000 / float(A)  # Pa
+            return f"Axial stress: σ = {sigma/1e6:.2f} MPa (P={P} kN, A={A} m²)"
+          elif calc == "bending":
+            M = values.get("M")  # kN·m
+            y = values.get("y")  # m (distance from neutral axis)
+            I = values.get("I")  # m^4
+            if None in (M, y, I):
+              return "error: M, y, I are required"
+            sigma = float(M) * 1000 * float(y) / float(I)  # Pa
+            return f"Bending stress: σ = {sigma/1e6:.2f} MPa (M={M} kN·m, y={y} m, I={I} m⁴)"
+
+        elif calc_type == "section_modulus":
+          # Rectangular section: S = b*h^2/6
+          b = values.get("b")  # m (width)
+          h = values.get("h")  # m (height)
+          shape = values.get("shape", "rectangular")
+          if shape == "rectangular":
+            if b is None or h is None:
+              return "error: b (m) and h (m) are required"
+            S = float(b) * float(h) ** 2 / 6
+            I = float(b) * float(h) ** 3 / 12
+            return f"Rectangular section: S = {S:.6g} m³, I = {I:.6g} m⁴ (b={b} m, h={h} m)"
+          elif shape == "circular":
+            d = values.get("d")  # m (diameter)
+            if d is None:
+              return "error: d (m) is required"
+            d = float(d)
+            S = 3.14159265359 * d ** 3 / 32
+            I = 3.14159265359 * d ** 4 / 64
+            return f"Circular section: S = {S:.6g} m³, I = {I:.6g} m⁴ (d={d} m)"
+
+        # ===== CIVIL ENGINEERING =====
+        elif calc_type == "settlement":
+          # Terzaghi settlement: S = q*B*(1-ν²)*If/E
+          q = values.get("q")  # kPa (applied pressure)
+          B = values.get("B")  # m (footing width)
+          nu = values.get("nu", 0.3)  # Poisson's ratio
+          If = values.get("If", 1.0)  # influence factor
+          E = values.get("E")  # kPa (soil modulus)
+          if None in (q, B, E):
+            return "error: q (kPa), B (m), E (kPa) are required"
+          q, B, E = float(q), float(B), float(E)
+          nu, If = float(nu), float(If)
+          S = q * B * (1 - nu ** 2) * If / E
+          return f"Settlement (Terzaghi): S = {S*1000:.2f} mm (q={q} kPa, B={B} m, E={E} kPa)"
+
+        elif calc_type == "bearing_capacity":
+          # Terzaghi: q_ult = c*Nc + q*Nq + 0.5*γ*B*Nγ
+          c = values.get("c", 0)  # kPa (cohesion)
+          q = values.get("q", 0)  # kPa (surcharge)
+          gamma = values.get("gamma", 18)  # kN/m³ (unit weight)
+          B = values.get("B")  # m (footing width)
+          phi = values.get("phi", 30)  # degrees (friction angle)
+          if B is None:
+            return "error: B (m) is required"
+          B, phi = float(B), float(phi)
+          phi_rad = phi * 3.14159265359 / 180
+          # Bearing capacity factors (simplified)
+          Nq = 3.14159265359 * (3 + phi) / 2  # approx
+          Nc = (Nq - 1) / 3.14159265359
+          Nγ = max(0, (Nq - 1) * 0.5)
+          q_ult = float(c) * Nc + float(q) * Nq + 0.5 * float(gamma) * B * Nγ
+          return f"Bearing capacity (Terzaghi approx): q_ult = {q_ult:.1f} kPa (φ={phi}°, B={B} m)"
+
+        elif calc_type == "earthwork":
+          # Volume = Length * Width * Depth
+          L = values.get("L")  # m
+          W = values.get("W")  # m
+          D = values.get("D")  # m
+          if None in (L, W, D):
+            return "error: L, W, D (all in m) are required"
+          V = float(L) * float(W) * float(D)
+          return f"Earthwork volume: V = {V:.1f} m³ (L={L}, W={W}, D={D} m)"
+
+        elif calc_type == "pipe_flow":
+          # Manning's equation: Q = (1/n) * A * R^(2/3) * S^(1/2)
+          n = values.get("n", 0.013)  # Manning's roughness
+          A = values.get("A")  # m² (cross-sectional area)
+          R = values.get("R")  # m (hydraulic radius)
+          S = values.get("S")  # m/m (slope)
+          if None in (A, R, S):
+            return "error: A (m²), R (m), S (m/m) are required"
+          n, A, R, S = float(n), float(A), float(R), float(S)
+          Q = (1 / n) * A * R ** (2/3) * S ** 0.5
+          return f"Pipe flow (Manning): Q = {Q:.3f} m³/s (n={n}, A={A}, R={R}, S={S})"
+
+        # ===== ELECTRICAL ENGINEERING =====
+        elif calc_type == "voltage_drop":
+          # VD = I * R * L (single phase) or VD = √3 * I * R * L (three phase)
+          I = values.get("I")  # A (current)
+          R = values.get("R")  # Ω/m (resistance per meter)
+          L = values.get("L")  # m (length)
+          phase = values.get("phase", 1)  # 1 or 3
+          if None in (I, R, L):
+            return "error: I (A), R (Ω/m), L (m) are required"
+          I, R, L = float(I), float(R), float(L)
+          if phase == 3:
+            VD = 1.732 * I * R * L
+            return f"Voltage drop (3φ): VD = {VD:.2f} V (I={I}A, R={R}Ω/m, L={L}m)"
+          else:
+            VD = 2 * I * R * L  # round trip
+            return f"Voltage drop (1φ): VD = {VD:.2f} V (I={I}A, R={R}Ω/m, L={L}m)"
+
+        elif calc_type == "power":
+          # P = V*I or P = I²*R or P = V²/R
+          calc = values.get("power_type", "vi")
+          if calc == "vi":
+            V = values.get("V")  # V
+            I = values.get("I")  # A
+            if V is None or I is None:
+              return "error: V and I are required"
+            P = float(V) * float(I)
+            return f"Power: P = {P:.1f} W (V={V}, I={I})"
+          elif calc == "i2r":
+            I = values.get("I")
+            R = values.get("R")
+            if I is None or R is None:
+              return "error: I and R are required"
+            P = float(I) ** 2 * float(R)
+            return f"Power loss: P = {P:.1f} W (I={I}A, R={R}Ω)"
+          elif calc == "v2r":
+            V = values.get("V")
+            R = values.get("R")
+            if V is None or R is None:
+              return "error: V and R are required"
+            P = float(V) ** 2 / float(R)
+            return f"Power: P = {P:.1f} W (V={V}, R={R}Ω)"
+
+        elif calc_type == "cable_ampacity":
+          # Simplified: check if current exceeds ampacity
+          I = values.get("I")  # A
+          ampacity = values.get("ampacity")  # A
+          if I is None or ampacity is None:
+            return "error: I (A) and ampacity (A) are required"
+          I, ampacity = float(I), float(ampacity)
+          if I <= ampacity:
+            return f"PASS: Current {I}A ≤ ampacity {ampacity}A (margin: {ampacity-I:.1f}A)"
+          return f"FAIL: Current {I}A > ampacity {ampacity}A (EXCEEDS by {I-ampacity:.1f}A)"
+
+        # ===== MECHANICAL ENGINEERING =====
+        elif calc_type == "pressure_drop":
+          # Darcy-Weisbach: ΔP = f * (L/D) * (ρ*v²/2)
+          f = values.get("f", 0.02)  # friction factor
+          L = values.get("L")  # m
+          D = values.get("D")  # m (diameter)
+          rho = values.get("rho", 1000)  # kg/m³
+          v = values.get("v")  # m/s (velocity)
+          if None in (L, D, v):
+            return "error: L (m), D (m), v (m/s) are required"
+          f, L, D, rho, v = float(f), float(L), float(D), float(rho), float(v)
+          dP = f * (L / D) * (rho * v ** 2 / 2)
+          return f"Pressure drop (Darcy): ΔP = {dP:.1f} Pa = {dP/1000:.3f} kPa"
+
+        elif calc_type == "flow_rate":
+          # Continuity: Q = A * v
+          A = values.get("A")  # m²
+          v = values.get("v")  # m/s
+          if A is None or v is None:
+            return "error: A (m²) and v (m/s) are required"
+          Q = float(A) * float(v)
+          return f"Flow rate: Q = {Q:.4f} m³/s = {Q*1000:.1f} L/s (A={A} m², v={v} m/s)"
+
+        elif calc_type == "pump_power":
+          # P = ρ * g * Q * H / η
+          rho = values.get("rho", 1000)  # kg/m³
+          Q = values.get("Q")  # m³/s
+          H = values.get("H")  # m (head)
+          eta = values.get("eta", 0.75)  # pump efficiency
+          if Q is None or H is None:
+            return "error: Q (m³/s) and H (m) are required"
+          rho, Q, H, eta = float(rho), float(Q), float(H), float(eta)
+          P = rho * 9.81 * Q * H / eta
+          return f"Pump power: P = {P/1000:.2f} kW (Q={Q} m³/s, H={H} m, η={eta})"
+
+        elif calc_type == "heat_transfer":
+          # Q = m * cp * ΔT
+          m = values.get("m")  # kg/s (mass flow rate)
+          cp = values.get("cp", 4186)  # J/(kg·K) (water)
+          dT = values.get("dT")  # K
+          if m is None or dT is None:
+            return "error: m (kg/s) and dT (K) are required"
+          m, cp, dT = float(m), float(cp), float(dT)
+          Q = m * cp * dT
+          return f"Heat transfer: Q = {Q/1000:.2f} kW (m={m} kg/s, cp={cp}, ΔT={dT} K)"
+
+        return f"error: unknown load_calc type '{calc_type}' for discipline '{discipline}'"
 
       return f"error: unknown check_type '{check_type}'"
     except Exception as exc:

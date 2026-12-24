@@ -428,6 +428,96 @@ def test_validate_engineering_load_calc():
   assert "45.00" in result  # 10 * 6^2 / 8 = 45
 
 
+def test_validate_engineering_structural():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Cantilever bending moment
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bending_moment", "support": "cantilever", "load_type": "udl",
+      "w": 10, "L": 4
+  }))
+  assert "cantilever" in result.lower()
+  assert "80.00" in result  # 10 * 4^2 / 2 = 80
+  # Axial stress
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "stress", "stress_type": "axial", "P": 100, "A": 0.01
+  }))
+  assert "Axial stress" in result
+  # Section modulus - rectangular
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "section_modulus", "shape": "rectangular", "b": 0.2, "h": 0.5
+  }))
+  assert "Rectangular section" in result
+
+
+def test_validate_engineering_civil():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Settlement
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "settlement", "q": 200, "B": 2, "E": 50000
+  }))
+  assert "Settlement" in result
+  # Earthwork volume
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "earthwork", "L": 10, "W": 5, "D": 2
+  }))
+  assert "Earthwork volume" in result
+  assert "100.0" in result  # 10 * 5 * 2 = 100
+  # Pipe flow (Manning)
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "pipe_flow", "A": 0.5, "R": 0.3, "S": 0.001
+  }))
+  assert "Pipe flow" in result or "Manning" in result
+
+
+def test_validate_engineering_electrical():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Voltage drop (single phase)
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "voltage_drop", "I": 20, "R": 0.001, "L": 50, "phase": 1
+  }))
+  assert "Voltage drop" in result
+  # Power (V*I)
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "power", "power_type": "vi", "V": 230, "I": 10
+  }))
+  assert "Power" in result
+  assert "2300" in result  # 230 * 10 = 2300
+  # Cable ampacity check
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "cable_ampacity", "I": 20, "ampacity": 25
+  }))
+  assert "PASS" in result
+
+
+def test_validate_engineering_mechanical():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Pressure drop (Darcy)
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "pressure_drop", "L": 100, "D": 0.1, "v": 2
+  }))
+  assert "Pressure drop" in result
+  # Flow rate
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "flow_rate", "A": 0.05, "v": 3
+  }))
+  assert "Flow rate" in result
+  assert "0.15" in result  # 0.05 * 3 = 0.15
+  # Pump power
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "pump_power", "Q": 0.01, "H": 50
+  }))
+  assert "Pump power" in result
+  # Heat transfer
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "heat_transfer", "m": 0.1, "dT": 20
+  }))
+  assert "Heat transfer" in result
+
+
 def test_facts_ledger_add_and_get():
   session = MockSession()
   shared = serve.SharedState(session)
