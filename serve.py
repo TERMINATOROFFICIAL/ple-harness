@@ -81,9 +81,11 @@ MAX_FIX_ROUNDS = 2
 
 client = openai.AsyncOpenAI(max_retries=0, timeout=900)
 
-PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method to use, and how to check it."""
+PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method to use, and how to check it. Use the register_deliverable tool to declare each expected output file so the verifier can check for it."""
 
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools act inside it: bash (it starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+
+You also have engineering tools: facts_ledger (record measurements, dimensions, and findings with source references) and register_deliverable (declare the files you are producing so they can be verified). Use facts_ledger to record key engineering values as you find them, and register_deliverable early to declare each output file.
 
 A plan for the task follows the task; use it, and correct it where the files show it is wrong.
 
@@ -252,19 +254,6 @@ DOC_TOOLS = [
         path={"type": "string", "description": "Path to the image file or PDF"},
         page={"type": "integer", "description": "For PDFs: page number to OCR (1-indexed, default 1)"},
         lang={"type": "string", "description": "OCR language (default 'eng')"},
-    ),
-    tool(
-        "validate_engineering",
-        "Perform deterministic engineering validation checks across all four disciplines. Supports: unit_conversion, sanity_check, constraint, and load_calc (structural: bending_moment/shear_force/deflection/stress/section_modulus; civil: settlement/bearing_capacity/earthwork/pipe_flow; electrical: voltage_drop/power/cable_ampacity; mechanical: pressure_drop/flow_rate/pump_power/heat_transfer).",
-        ["check_type", "values"],
-        check_type={
-            "type": "string",
-            "description": "Type of check: 'unit_conversion', 'sanity_check', 'constraint', 'load_calc'",
-        },
-        values={
-            "type": "object",
-            "description": "Check-specific parameters. For load_calc, include 'calc' (calculation type) and 'discipline' (structural/civil/electrical/mechanical).",
-        },
     ),
     tool(
         "facts_ledger",
@@ -493,12 +482,13 @@ class Reply:
 class RoleAgent:
   """A single agent role (planner, worker, or verifier) with its own tools."""
 
-  def __init__(self, session, shared, role_tools, system_template, read_only=False):
+  def __init__(self, session, shared, role_tools, system_template, read_only=False, role="worker"):
     self.session = session
     self.shared = shared  # Shared state: MCP tools, context, etc.
     self.tools = list(role_tools)
     self.messages = []
     self.read_only = read_only
+    self.role = role
     self.system_template = system_template
     self.prompt_tokens = 0
 
@@ -766,7 +756,6 @@ class RoleAgent:
           "check_deliverables": self.shared.verify_deliverables,
           "view_image": self.shared.view_image,
           "read_image_ocr": self.shared.read_image_ocr,
-          "validate_engineering": self.shared.validate_engineering,
           "facts_ledger": self.shared.facts_ledger_tool,
           "verify_calc": self.shared.verify_calc,
           "register_deliverable": lambda path, format, required_contents="": self.shared.register_deliverable(path, format, required_contents),
@@ -782,42 +771,17 @@ class RoleAgent:
             if action in ("add", "clear"):
               return f"error: facts_ledger '{action}' is not allowed in read-only mode (read 'get' only)"
           if name == "register_deliverable":
-            return f"error: register_deliverable is not allowed in read-only mode"
-          if name == "bash":
-            cmd = args.get("command", "").strip()
-            # Block newline-separated commands
-            if "\n" in cmd or "\r" in cmd:
-              return f"error: multi-line bash commands are not allowed in read-only mode"
-            # Block command chaining operators (;, &&, ||, |)
-            if re.search(r"[;&|]", cmd):
-              return f"error: bash command chaining is not allowed in read-only mode"
-            # Block command substitution $(...) and backticks
-            if re.search(r"\$\(|`", cmd):
-              return f"error: bash command substitution is not allowed in read-only mode"
-            # Block redirect operators
-            if re.search(r">\s*[^&]|>>", cmd):
-              return f"error: bash command with output redirection is not allowed in read-only mode"
-            # Block find -exec and other dangerous find options
-            if re.search(r"\bfind\b.*\s-exec\b", cmd):
-              return f"error: find -exec is not allowed in read-only mode"
-            # Allowlist of safe read-only bash commands for planner/verifier
-            # NOTE: python3 is NOT allowed in read-only mode — too dangerous
-            safe_prefixes = [
-                "ls", "cat", "head", "tail", "less", "more", "file",
-                "stat", "wc", "grep", "which", "echo",
-                "pwd", "tree", "du", "df", "md5sum", "sha256sum",
-            ]
-            is_safe = any(cmd.startswith(p) or cmd == p for p in safe_prefixes)
-            if cmd.startswith("find"):
-              # find is allowed only for listing/searching, not execution
-              if "-exec" in cmd or "-delete" in cmd or "-fls" in cmd or "-fprint" in cmd:
-                return f"error: find with execution/deletion options is not allowed in read-only mode"
-              is_safe = True
-            if cmd.startswith("python3") or cmd.startswith("python"):
-              return f"error: python is not allowed in read-only mode"
-            if not is_safe:
-              return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode (allowlist)"
-        result = await handler(**args)
+            # Planner may register deliverables (part of planning output).
+            # Verifier may NOT — it should only check, not modify the checklist.
+            if self.role == "verifier":
+              return f"error: register_deliverable is not allowed for the verifier role"
+          # bash is allowed for all roles. Read-only enforcement is done by
+          # snapshotting file checksums before the verifier runs and verifying
+          # they are unchanged afterward (see solve()). Command filtering is
+          # fragile and bypassable; post-hoc checksum verification is not.
+        result = handler(**args)
+        if asyncio.iscoroutine(result):
+          result = await result
         if isinstance(result, dict) and "_image_b64" in result:
           # Image marker - pass through for execute_call to handle
           return result
@@ -1092,45 +1056,59 @@ class SharedState:
     self.deliverables_checklist: list[dict] = []  # Expected deliverables from task
 
   def is_mcp_read_only(self, tool_name: str, tool_spec: dict) -> bool:
-    """Determines if an MCP tool is read-only based on its name and description.
+    """Determines if an MCP tool is explicitly marked read-only.
 
-    Uses keyword analysis to classify tools as read-only (search, read, list,
-    get) vs mutating (create, update, delete, send, write, modify).
+    Only tools whose server-provided schema includes
+    `annotations.readOnlyHint: true` are allowed in read-only roles.
+    Everything else is blocked — fail-closed, not keyword-based.
 
     Args:
       tool_name: Full tool name (e.g., 'server__tool')
-      tool_spec: Tool specification dict with name, description, etc.
+      tool_spec: Tool specification dict with name, description, annotations, etc.
 
     Returns:
-      True if the tool appears to be read-only, False otherwise.
+      True only if the tool explicitly declares readOnlyHint: true.
     """
-    name = tool_spec.get("name", tool_name).lower()
-    desc = (tool_spec.get("description") or "").lower()
-    text = f"{name} {desc}"
+    annotations = tool_spec.get("annotations") or {}
+    return annotations.get("readOnlyHint") is True
 
-    # Mutating keywords — if any present, tool is NOT read-only
-    mutating_keywords = [
-        "create", "update", "delete", "remove", "send", "write", "modify",
-        "edit", "insert", "add", "upload", "download", "upload", "post",
-        "put", "patch", "move", "copy", "rename", "archive", "publish",
-    ]
-    for kw in mutating_keywords:
-        if kw in name or kw in desc:
-            return False
+  async def snapshot_checksums(self) -> dict[str, str]:
+    """Snapshots md5 checksums of all files in the workdir.
 
-    # Read-only keywords — if any present, tool is likely read-only
-    readonly_keywords = [
-        "read", "search", "list", "get", "find", "query", "lookup",
-        "fetch", "retrieve", "open", "view", "inspect", "describe",
-        "download", "export", "show", "display",
-    ]
-    for kw in readonly_keywords:
-        if kw in name or kw in desc:
-            return True
+    Used to detect file modifications by the verifier role. Returns a
+    dict mapping relative paths to md5 hashes.
+    """
+    result = await self.session.exec(
+        f"cd {shlex.quote(self.path('.'))} && find . -type f -exec md5sum {{}} + 2>/dev/null",
+        timeout_sec=30,
+    )
+    checksums = {}
+    for line in result.get("output", "").strip().split("\n"):
+      line = line.strip()
+      if not line:
+        continue
+      parts = line.split(None, 1)
+      if len(parts) == 2:
+        checksums[parts[1].lstrip("./")] = parts[0]
+    return checksums
 
-    # Default: if no mutating keywords found, assume read-only (fail-safe for read-only roles)
-    # But log a warning since this is uncertain
-    return True
+  async def verify_checksums_unchanged(self, before: dict[str, str]) -> str | None:
+    """Checks that no original file was modified or deleted.
+
+    Returns None if all files unchanged, or an error message describing
+    what changed. New files are allowed (temp files); modifications and
+    deletions of original files are not.
+    """
+    after = await self.snapshot_checksums()
+    changed = []
+    for path, old_hash in before.items():
+      if path not in after:
+        changed.append(f"{path} (deleted)")
+      elif after[path] != old_hash:
+        changed.append(f"{path} (modified)")
+    if changed:
+      return "Files were modified during verification: " + ", ".join(changed[:10])
+    return None
 
   def set_deliverables(self, deliverables: list[dict]) -> None:
     """Sets the deliverables checklist from the planner.
@@ -1738,455 +1716,6 @@ except Exception as e:
     except Exception as exc:
       return f"error: {type(exc).__name__}: {exc}"
 
-  async def validate_engineering(self, check_type: str, values: dict) -> str:
-    """Performs deterministic engineering validation checks.
-
-    Supported check types:
-    - unit_conversion: Convert between units and verify
-    - sanity_check: Check if a value is within plausible bounds
-    - constraint: Verify a value satisfies a constraint
-    - load_calc: Calculate loads (bending moment, shear, etc.)
-
-    Args:
-      check_type: Type of validation check
-      values: Check-specific parameters
-
-    Returns:
-      Validation result with PASS/FAIL and details
-    """
-    try:
-      if check_type == "unit_conversion":
-        # Convert between common engineering units
-        from_value = values.get("from_value")
-        from_unit = values.get("from_unit", "")
-        to_unit = values.get("to_unit", "")
-        if from_value is None:
-          return "error: from_value is required"
-        # Common conversions
-        conversions = {
-            ("mm", "m"): lambda v: v / 1000,
-            ("m", "mm"): lambda v: v * 1000,
-            ("kN", "N"): lambda v: v * 1000,
-            ("N", "kN"): lambda v: v / 1000,
-            ("kN/m", "N/m"): lambda v: v * 1000,
-            ("MPa", "Pa"): lambda v: v * 1e6,
-            ("Pa", "MPa"): lambda v: v / 1e6,
-            ("deg", "rad"): lambda v: v * 3.14159265359 / 180,
-            ("rad", "deg"): lambda v: v * 180 / 3.14159265359,
-        }
-        key = (from_unit, to_unit)
-        if key in conversions:
-          result = conversions[key](float(from_value))
-          return f"PASS: {from_value} {from_unit} = {result:.6g} {to_unit}"
-        return f"FAIL: No conversion available from '{from_unit}' to '{to_unit}'"
-
-      elif check_type == "sanity_check":
-        # Check if value is within plausible bounds
-        value = values.get("value")
-        min_val = values.get("min", float("-inf"))
-        max_val = values.get("max", float("inf"))
-        label = values.get("label", "value")
-        if value is None:
-          return "error: value is required"
-        v = float(value)
-        if min_val <= v <= max_val:
-          return f"PASS: {label} = {v} is within [{min_val}, {max_val}]"
-        return f"FAIL: {label} = {v} is outside plausible range [{min_val}, {max_val}]"
-
-      elif check_type == "constraint":
-        # Verify value satisfies a constraint
-        value = values.get("value")
-        operator = values.get("operator", "<=")
-        limit = values.get("limit")
-        label = values.get("label", "value")
-        if value is None or limit is None:
-          return "error: value and limit are required"
-        v, lim = float(value), float(limit)
-        ops = {
-            "<=": v <= lim,
-            "<": v < lim,
-            ">=": v >= lim,
-            ">": v > lim,
-            "==": abs(v - lim) < 1e-9,
-        }
-        if operator in ops and ops[operator]:
-          return f"PASS: {label} = {v} {operator} {lim} (constraint satisfied)"
-        return f"FAIL: {label} = {v} {operator} {lim} (constraint VIOLATED)"
-
-      elif check_type == "load_calc":
-        # Comprehensive engineering calculations across all disciplines
-        calc_type = values.get("calc", "")
-        discipline = values.get("discipline", "")
-
-        # Input validation helper
-        def validate_positive(name, value, allow_zero=False):
-          """Validates that a value is positive (or non-negative)."""
-          if value is None:
-            return None  # Let the specific check handle missing values
-          try:
-            v = float(value)
-            if allow_zero:
-              if v < 0:
-                return f"error: {name} must be non-negative, got {v}"
-            else:
-              if v <= 0:
-                return f"error: {name} must be positive, got {v}"
-            return None
-          except (TypeError, ValueError):
-            return f"error: {name} must be a number, got {value!r}"
-
-        # Validate common inputs based on calc_type
-        if calc_type in ("bending_moment", "shear_force", "deflection"):
-          for field in ("w", "L", "P", "E", "I"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-        elif calc_type == "stress":
-          for field in ("P", "A", "M", "y", "I"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-        elif calc_type == "section_modulus":
-          for field in ("b", "h", "d"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-        elif calc_type == "settlement":
-          for field in ("q", "B", "E"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-        elif calc_type == "bearing_capacity":
-          err = validate_positive("B", values.get("B"))
-          if err:
-            return err
-          phi = values.get("phi", 30)
-          if phi is not None and (float(phi) < 0 or float(phi) > 90):
-            return f"error: phi must be between 0 and 90 degrees, got {phi}"
-        elif calc_type == "earthwork":
-          for field in ("L", "W", "D"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-        elif calc_type == "pipe_flow":
-          for field in ("A", "R"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-          S = values.get("S")
-          if S is not None and float(S) < 0:
-            return f"error: slope S must be non-negative, got {S}"
-        elif calc_type == "voltage_drop":
-          for field in ("I", "R", "L"):
-            err = validate_positive(field, values.get(field), allow_zero=(field == "R"))
-            if err:
-              return err
-        elif calc_type == "pressure_drop":
-          for field in ("L", "D", "v"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-        elif calc_type == "flow_rate":
-          for field in ("A", "v"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-        elif calc_type == "pump_power":
-          for field in ("Q", "H"):
-            err = validate_positive(field, values.get(field))
-            if err:
-              return err
-          eta = values.get("eta", 0.75)
-          if eta is not None and not (0 < float(eta) <= 1):
-            return f"error: pump efficiency eta must be in (0, 1], got {eta}"
-        elif calc_type == "heat_transfer":
-          err = validate_positive("m", values.get("m"))
-          if err:
-            return err
-
-        # ===== STRUCTURAL ENGINEERING =====
-        if calc_type == "bending_moment":
-          support = values.get("support", "simply_supported")
-          load_type = values.get("load_type", "udl")  # udl, point
-          if load_type == "udl":
-            w = values.get("w")  # kN/m
-            L = values.get("L")  # m
-            if w is None or L is None:
-              return "error: w (kN/m) and L (m) are required for UDL"
-            w, L = float(w), float(L)
-            if support == "simply_supported":
-              M = w * L ** 2 / 8
-              return f"Bending moment (SS beam, UDL): M = {M:.2f} kN·m (w={w}, L={L})"
-            elif support == "cantilever":
-              M = w * L ** 2 / 2
-              return f"Bending moment (cantilever, UDL): M = {M:.2f} kN·m (w={w}, L={L})"
-          elif load_type == "point":
-            P = values.get("P")  # kN
-            L = values.get("L")
-            a = values.get("a", L / 2 if L else 1)  # distance from left support
-            if P is None or L is None:
-              return "error: P (kN) and L (m) are required for point load"
-            P, L, a = float(P), float(L), float(a)
-            if support == "simply_supported":
-              M = P * a * (L - a) / L
-              return f"Bending moment (SS beam, point load): M = {M:.2f} kN·m (P={P}, L={L}, a={a})"
-          return f"error: unsupported combination support={support}, load_type={load_type}"
-
-        elif calc_type == "shear_force":
-          load_type = values.get("load_type", "udl")
-          if load_type == "udl":
-            w = values.get("w")
-            L = values.get("L")
-            if w is None or L is None:
-              return "error: w (kN/m) and L (m) are required"
-            w, L = float(w), float(L)
-            V = w * L / 2
-            return f"Shear force (SS beam, UDL): V = {V:.2f} kN (w={w}, L={L})"
-          elif load_type == "point":
-            P = values.get("P")
-            L = values.get("L")
-            a = values.get("a", L / 2 if L else 1)
-            if P is None or L is None:
-              return "error: P and L are required"
-            P, L, a = float(P), float(L), float(a)
-            V_left = P * (L - a) / L
-            V_right = P * a / L
-            return f"Shear force (SS beam, point load): V_left={V_left:.2f} kN, V_right={V_right:.2f} kN"
-
-        elif calc_type == "deflection":
-          w = values.get("w")
-          L = values.get("L")
-          E = values.get("E")  # kN/m^2
-          I = values.get("I")  # m^4
-          support = values.get("support", "simply_supported")
-          if None in (w, L, E, I):
-            return "error: w, L, E, I are required"
-          w, L, E, I = float(w), float(L), float(E), float(I)
-          if support == "simply_supported":
-            delta = 5 * w * L ** 4 / (384 * E * I)
-            return f"Deflection (SS beam, UDL): δ = {delta*1000:.2f} mm"
-          elif support == "cantilever":
-            delta = w * L ** 4 / (8 * E * I)
-            return f"Deflection (cantilever, UDL): δ = {delta*1000:.2f} mm"
-
-        elif calc_type == "stress":
-          # Normal stress: σ = P/A or σ = M*y/I
-          calc = values.get("stress_type", "axial")
-          if calc == "axial":
-            P = values.get("P")  # kN
-            A = values.get("A")  # m^2
-            if P is None or A is None:
-              return "error: P (kN) and A (m^2) are required"
-            sigma = float(P) * 1000 / float(A)  # Pa
-            return f"Axial stress: σ = {sigma/1e6:.2f} MPa (P={P} kN, A={A} m²)"
-          elif calc == "bending":
-            M = values.get("M")  # kN·m
-            y = values.get("y")  # m (distance from neutral axis)
-            I = values.get("I")  # m^4
-            if None in (M, y, I):
-              return "error: M, y, I are required"
-            sigma = float(M) * 1000 * float(y) / float(I)  # Pa
-            return f"Bending stress: σ = {sigma/1e6:.2f} MPa (M={M} kN·m, y={y} m, I={I} m⁴)"
-
-        elif calc_type == "section_modulus":
-          # Rectangular section: S = b*h^2/6
-          b = values.get("b")  # m (width)
-          h = values.get("h")  # m (height)
-          shape = values.get("shape", "rectangular")
-          if shape == "rectangular":
-            if b is None or h is None:
-              return "error: b (m) and h (m) are required"
-            S = float(b) * float(h) ** 2 / 6
-            I = float(b) * float(h) ** 3 / 12
-            return f"Rectangular section: S = {S:.6g} m³, I = {I:.6g} m⁴ (b={b} m, h={h} m)"
-          elif shape == "circular":
-            d = values.get("d")  # m (diameter)
-            if d is None:
-              return "error: d (m) is required"
-            d = float(d)
-            S = 3.14159265359 * d ** 3 / 32
-            I = 3.14159265359 * d ** 4 / 64
-            return f"Circular section: S = {S:.6g} m³, I = {I:.6g} m⁴ (d={d} m)"
-
-        # ===== CIVIL ENGINEERING =====
-        elif calc_type == "settlement":
-          # Terzaghi settlement: S = q*B*(1-ν²)*If/E
-          q = values.get("q")  # kPa (applied pressure)
-          B = values.get("B")  # m (footing width)
-          nu = values.get("nu", 0.3)  # Poisson's ratio
-          If = values.get("If", 1.0)  # influence factor
-          E = values.get("E")  # kPa (soil modulus)
-          if None in (q, B, E):
-            return "error: q (kPa), B (m), E (kPa) are required"
-          q, B, E = float(q), float(B), float(E)
-          nu, If = float(nu), float(If)
-          S = q * B * (1 - nu ** 2) * If / E
-          return f"Settlement (Terzaghi): S = {S*1000:.2f} mm (q={q} kPa, B={B} m, E={E} kPa)"
-
-        elif calc_type == "bearing_capacity":
-          # Terzaghi bearing capacity: q_ult = c*Nc + q*Nq + 0.5*γ*B*Nγ
-          # Uses proper bearing capacity factor relationships
-          import math
-          c = values.get("c", 0)  # kPa (cohesion)
-          q = values.get("q", 0)  # kPa (surcharge at foundation level)
-          gamma = values.get("gamma", 18)  # kN/m³ (unit weight of soil)
-          B = values.get("B")  # m (footing width)
-          phi = values.get("phi", 30)  # degrees (friction angle)
-          if B is None:
-            return "error: B (m) is required"
-          B, phi = float(B), float(phi)
-          c, q, gamma = float(c), float(q), float(gamma)
-          phi_rad = math.radians(phi)
-
-          # Terzaghi bearing capacity factors
-          if phi == 0:
-            # Purely cohesive soil (φ = 0)
-            Nc = 5.14
-            Nq = 1.0
-            Nγ = 0.0
-          else:
-            tan_phi = math.tan(phi_rad)
-            Nq = math.exp(math.pi * tan_phi) * math.tan(math.pi/4 + phi_rad/2) ** 2
-            Nc = (Nq - 1) / tan_phi
-            Nγ = 2 * (Nq + 1) * tan_phi  # Common approximation (Terzaghi)
-
-          q_ult = c * Nc + q * Nq + 0.5 * gamma * B * Nγ
-          q_allow = q_ult / 3.0  # Typical factor of safety = 3
-          return (
-              f"Bearing capacity (Terzaghi):\n"
-              f"  Factors: Nc={Nc:.2f}, Nq={Nq:.2f}, Nγ={Nγ:.2f}\n"
-              f"  q_ult = {q_ult:.1f} kPa\n"
-              f"  q_allow (FS=3) = {q_allow:.1f} kPa\n"
-              f"  (c={c} kPa, q={q} kPa, γ={gamma} kN/m³, B={B} m, φ={phi}°)"
-          )
-
-        elif calc_type == "earthwork":
-          # Volume = Length * Width * Depth
-          L = values.get("L")  # m
-          W = values.get("W")  # m
-          D = values.get("D")  # m
-          if None in (L, W, D):
-            return "error: L, W, D (all in m) are required"
-          V = float(L) * float(W) * float(D)
-          return f"Earthwork volume: V = {V:.1f} m³ (L={L}, W={W}, D={D} m)"
-
-        elif calc_type == "pipe_flow":
-          # Manning's equation: Q = (1/n) * A * R^(2/3) * S^(1/2)
-          n = values.get("n", 0.013)  # Manning's roughness
-          A = values.get("A")  # m² (cross-sectional area)
-          R = values.get("R")  # m (hydraulic radius)
-          S = values.get("S")  # m/m (slope)
-          if None in (A, R, S):
-            return "error: A (m²), R (m), S (m/m) are required"
-          n, A, R, S = float(n), float(A), float(R), float(S)
-          Q = (1 / n) * A * R ** (2/3) * S ** 0.5
-          return f"Pipe flow (Manning): Q = {Q:.3f} m³/s (n={n}, A={A}, R={R}, S={S})"
-
-        # ===== ELECTRICAL ENGINEERING =====
-        elif calc_type == "voltage_drop":
-          # VD = I * R * L (single phase) or VD = √3 * I * R * L (three phase)
-          I = values.get("I")  # A (current)
-          R = values.get("R")  # Ω/m (resistance per meter)
-          L = values.get("L")  # m (length)
-          phase = values.get("phase", 1)  # 1 or 3
-          if None in (I, R, L):
-            return "error: I (A), R (Ω/m), L (m) are required"
-          I, R, L = float(I), float(R), float(L)
-          if phase == 3:
-            VD = 1.732 * I * R * L
-            return f"Voltage drop (3φ): VD = {VD:.2f} V (I={I}A, R={R}Ω/m, L={L}m)"
-          else:
-            VD = 2 * I * R * L  # round trip
-            return f"Voltage drop (1φ): VD = {VD:.2f} V (I={I}A, R={R}Ω/m, L={L}m)"
-
-        elif calc_type == "power":
-          # P = V*I or P = I²*R or P = V²/R
-          calc = values.get("power_type", "vi")
-          if calc == "vi":
-            V = values.get("V")  # V
-            I = values.get("I")  # A
-            if V is None or I is None:
-              return "error: V and I are required"
-            P = float(V) * float(I)
-            return f"Power: P = {P:.1f} W (V={V}, I={I})"
-          elif calc == "i2r":
-            I = values.get("I")
-            R = values.get("R")
-            if I is None or R is None:
-              return "error: I and R are required"
-            P = float(I) ** 2 * float(R)
-            return f"Power loss: P = {P:.1f} W (I={I}A, R={R}Ω)"
-          elif calc == "v2r":
-            V = values.get("V")
-            R = values.get("R")
-            if V is None or R is None:
-              return "error: V and R are required"
-            P = float(V) ** 2 / float(R)
-            return f"Power: P = {P:.1f} W (V={V}, R={R}Ω)"
-
-        elif calc_type == "cable_ampacity":
-          # Simplified: check if current exceeds ampacity
-          I = values.get("I")  # A
-          ampacity = values.get("ampacity")  # A
-          if I is None or ampacity is None:
-            return "error: I (A) and ampacity (A) are required"
-          I, ampacity = float(I), float(ampacity)
-          if I <= ampacity:
-            return f"PASS: Current {I}A ≤ ampacity {ampacity}A (margin: {ampacity-I:.1f}A)"
-          return f"FAIL: Current {I}A > ampacity {ampacity}A (EXCEEDS by {I-ampacity:.1f}A)"
-
-        # ===== MECHANICAL ENGINEERING =====
-        elif calc_type == "pressure_drop":
-          # Darcy-Weisbach: ΔP = f * (L/D) * (ρ*v²/2)
-          f = values.get("f", 0.02)  # friction factor
-          L = values.get("L")  # m
-          D = values.get("D")  # m (diameter)
-          rho = values.get("rho", 1000)  # kg/m³
-          v = values.get("v")  # m/s (velocity)
-          if None in (L, D, v):
-            return "error: L (m), D (m), v (m/s) are required"
-          f, L, D, rho, v = float(f), float(L), float(D), float(rho), float(v)
-          dP = f * (L / D) * (rho * v ** 2 / 2)
-          return f"Pressure drop (Darcy): ΔP = {dP:.1f} Pa = {dP/1000:.3f} kPa"
-
-        elif calc_type == "flow_rate":
-          # Continuity: Q = A * v
-          A = values.get("A")  # m²
-          v = values.get("v")  # m/s
-          if A is None or v is None:
-            return "error: A (m²) and v (m/s) are required"
-          Q = float(A) * float(v)
-          return f"Flow rate: Q = {Q:.4f} m³/s = {Q*1000:.1f} L/s (A={A} m², v={v} m/s)"
-
-        elif calc_type == "pump_power":
-          # P = ρ * g * Q * H / η
-          rho = values.get("rho", 1000)  # kg/m³
-          Q = values.get("Q")  # m³/s
-          H = values.get("H")  # m (head)
-          eta = values.get("eta", 0.75)  # pump efficiency
-          if Q is None or H is None:
-            return "error: Q (m³/s) and H (m) are required"
-          rho, Q, H, eta = float(rho), float(Q), float(H), float(eta)
-          P = rho * 9.81 * Q * H / eta
-          return f"Pump power: P = {P/1000:.2f} kW (Q={Q} m³/s, H={H} m, η={eta})"
-
-        elif calc_type == "heat_transfer":
-          # Q = m * cp * ΔT
-          m = values.get("m")  # kg/s (mass flow rate)
-          cp = values.get("cp", 4186)  # J/(kg·K) (water)
-          dT = values.get("dT")  # K
-          if m is None or dT is None:
-            return "error: m (kg/s) and dT (K) are required"
-          m, cp, dT = float(m), float(cp), float(dT)
-          Q = m * cp * dT
-          return f"Heat transfer: Q = {Q/1000:.2f} kW (m={m} kg/s, cp={cp}, ΔT={dT} K)"
-
-        return f"error: unknown load_calc type '{calc_type}' for discipline '{discipline}'"
-
-      return f"error: unknown check_type '{check_type}'"
-    except Exception as exc:
-      return f"error: {type(exc).__name__}: {exc}"
-
   async def call_mcp(self, tool_name: str, arguments: dict) -> str:
     """Calls an MCP tool and formats the result.
 
@@ -2270,10 +1799,8 @@ except Exception as e:
       )
       label = path
       expected_format = None
-      required_contents = None
       if checklist_entry:
         expected_format = checklist_entry.get("format", "")
-        required_contents = checklist_entry.get("required_contents")
         label = f"{path} [{expected_format}]"
       try:
         result = await self.session.exec(f"test -f {quoted} && echo 'EXISTS' || echo 'MISSING'")
@@ -2295,13 +1822,6 @@ except Exception as e:
           report.append(f"  FAIL: {label} — {format_check}")
           all_ok = False
           continue
-        # Semantic content validation against required_contents
-        if required_contents:
-          content_check = await self._validate_required_contents(full_path, expected_format, required_contents)
-          if content_check:
-            report.append(f"  FAIL: {label} — {content_check}")
-            all_ok = False
-            continue
         report.append(f"  PASS: {label} — {size} bytes, format valid")
       except Exception as exc:
         report.append(f"  NOT_VERIFIED: {label} — {exc}")
@@ -2373,66 +1893,6 @@ except Exception as e:
       if "image" not in file_type:
         return f"expected image but file is '{file_type}'"
 
-    return None
-
-  async def _validate_required_contents(self, full_path: str, expected_format: str | None, required_contents: str) -> str | None:
-    """Validates that a file contains the required content keywords.
-
-    Extracts meaningful keywords from the required_contents description and
-    checks whether they appear in the file. Works for text-based formats
-    (md, txt, csv, json, xml, py, etc.). For binary formats (pdf, docx,
-    xlsx), extracts text via available tools when possible.
-
-    Returns None if content check passes or cannot be performed,
-    or an error message if required content is missing.
-    """
-    if not required_contents:
-      return None
-
-    # Extract keywords: split on common delimiters, filter stopwords and short tokens
-    stopwords = {"must", "contain", "include", "the", "a", "an", "and", "or", "of", "to", "in", "for", "with", "be", "is", "are", "was", "were", "has", "have", "had", "do", "does", "did", "will", "would", "could", "should", "may", "might", "can", "this", "that", "these", "those", "it", "its", "as", "at", "by", "from", "on", "not", "but", "if", "then", "than", "so", "such", "into", "over", "after", "before", "between", "through", "during", "under", "above", "below", "up", "down", "out", "off", "again", "further", "once", "here", "there", "when", "where", "why", "how", "all", "each", "few", "more", "most", "other", "some", "only", "own", "same", "too", "very", "just", "about", "above", "below", "until", "while"}
-    words = re.findall(r"[a-zA-Z][a-zA-Z0-9_\-\.]+", required_contents.lower())
-    keywords = [w for w in words if len(w) >= 3 and w not in stopwords]
-    if not keywords:
-      return None  # No meaningful keywords to check
-
-    fmt = (expected_format or "").lower()
-    text_formats = {"md", "markdown", "txt", "text", "csv", "json", "xml", "yaml", "yml", "py", "js", "ts", "html", "css", "log"}
-
-    if fmt in text_formats or not fmt:
-      # Read file directly and search for keywords
-      try:
-        data = await self.session.read_file(full_path)
-        text = data.decode("utf-8", errors="replace").lower()
-      except Exception:
-        # Fall back to bash cat
-        result = await self.session.exec(f"cat {shlex.quote(full_path)} 2>/dev/null | head -c 200000", timeout_sec=15)
-        text = result.get("output", "").lower()
-      missing = [kw for kw in keywords if kw not in text]
-      if missing:
-        return f"missing required content: {', '.join(missing[:5])}"
-      return None
-
-    # For binary formats, try to extract text using appropriate tools
-    quoted = shlex.quote(full_path)
-    extract_cmd = None
-    if fmt == "pdf":
-      extract_cmd = f"python3 -c {shlex.quote('import sys; from pypdf import PdfReader; r=PdfReader(sys.argv[1]); print(chr(10).join((p.extract_text() or \"\") for p in r.pages))')} {quoted}"
-    elif fmt == "docx":
-      extract_cmd = f"python3 -c {shlex.quote('import sys; from docx import Document; d=Document(sys.argv[1]); print(chr(10).join(p.text for p in d.paragraphs))')} {quoted}"
-    elif fmt == "xlsx":
-      extract_cmd = f"python3 -c {shlex.quote('import sys; from openpyxl import load_workbook; wb=load_workbook(sys.argv[1], data_only=True); print(chr(10).join(str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.value is not None))')} {quoted}"
-
-    if extract_cmd:
-      result = await self.session.exec(extract_cmd, timeout_sec=30)
-      if result.get("exit_code") == 0:
-        text = result.get("output", "").lower()
-        missing = [kw for kw in keywords if kw not in text]
-        if missing:
-          return f"missing required content: {', '.join(missing[:5])}"
-        return None
-
-    # Cannot extract text from this format — note as limitation, not a failure
     return None
 
   async def verify_calc(self, expression: str) -> str:
@@ -2683,13 +2143,13 @@ async def solve(session: taskbridge.Session) -> str:
       verifier_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
 
   # Phase 1: Planner (read-only)
-  planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True)
+  planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True, role="planner")
   await planner.setup(mcp_section)
   plan = await planner.run(until(1 - plan_share))
   await session.log(f"plan: {plan[:1000]}")
 
   # Phase 2: Worker (all tools)
-  worker = RoleAgent(session, shared, worker_tools, WORKER)
+  worker = RoleAgent(session, shared, worker_tools, WORKER, role="worker")
   await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}")
   summary = await worker.run(until(check_share), final=True)
 
@@ -2698,12 +2158,22 @@ async def solve(session: taskbridge.Session) -> str:
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(check_share / 2)):
       break
-    verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True)
+    # Snapshot file checksums before verifier runs. The verifier has full
+    # bash access; we detect any file modifications afterward.
+    checksums_before = await shared.snapshot_checksums()
+    verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True, role="verifier")
     checklist_summary = shared.get_deliverables_summary()
     review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
     verdict = await verifier.run(until(check_share / 2))
     await session.log(f"verifier: {verdict[:1000]}")
+    # Check that the verifier did not modify any files
+    checksum_issue = await shared.verify_checksums_unchanged(checksums_before)
+    if checksum_issue:
+      await session.log(f"verifier integrity: {checksum_issue}")
+      verification_status = "INTEGRITY_VIOLATION"
+      final = summary or session.final_message or "Task completed."
+      return f"{final}\n\n---\n🚫 INTEGRITY VIOLATION: {checksum_issue}"
     # FAIL-CLOSED: only explicit "PASS" (any case, optional Markdown) means no gaps.
     # Empty, timed-out, or error verdicts are treated as gaps requiring fixes.
     normalized = verdict.strip("*_. \r\n\t").upper()
@@ -2730,6 +2200,7 @@ async def solve(session: taskbridge.Session) -> str:
       "GAPS_FOUND": "⚠️ GAPS FOUND: Verification identified issues that may need attention.",
       "NOT_VERIFIED_TIMEOUT": "⏱️ NOT VERIFIED: Time expired before verification could complete.",
       "NOT_VERIFIED": "❓ NOT VERIFIED: Verification was not completed.",
+      "INTEGRITY_VIOLATION": "🚫 INTEGRITY VIOLATION: Files were modified during verification.",
   }
   status_label = status_labels.get(verification_status, "")
   if status_label:

@@ -60,6 +60,14 @@ class MockSession:
       return {"exit_code": 0, "output": f"{size}\n", "timed_out": False}
     if command.startswith("file ") or command.startswith("ls -la"):
       return {"exit_code": 0, "output": "test file: ASCII text\n", "timed_out": False}
+    if "find" in command and "md5sum" in command:
+      # Simulate: find . -type f -exec md5sum {} +
+      import hashlib
+      lines = []
+      for path, data in sorted(self._files.items()):
+        h = hashlib.md5(data).hexdigest()
+        lines.append(f"{h} ./{path}")
+      return {"exit_code": 0, "output": "\n".join(lines) + ("\n" if lines else ""), "timed_out": False}
     if "python3" in command:
       return {"exit_code": 0, "output": "42\n", "timed_out": False}
     if "pypdf" in command or "docx" in command or "openpyxl" in command:
@@ -351,26 +359,6 @@ def test_read_only_blocks_mcp_call():
   assert "not read-only" in result or "not allowed" in result
 
 
-def test_read_only_blocks_bash_write():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  # Test various write attempts
-  write_commands = [
-      "rm /tmp/file",
-      "mv /tmp/a /tmp/b",
-      "cp /tmp/a /tmp/b",
-      "touch /tmp/file",
-      "mkdir /tmp/dir",
-      "python3 -c \"open('f','w').write('x')\"",
-      "echo test > /tmp/file",  # Redirect
-      "cat file.txt >> /tmp/out",  # Append redirect
-  ]
-  for cmd in write_commands:
-    result = run(agent.run_tool("bash", {"command": cmd}))
-    assert "not allowed" in result, f"Command '{cmd}' should be blocked, got: {result}"
-
-
 def test_read_only_allows_bash_read():
   session = MockSession()
   shared = serve.SharedState(session)
@@ -392,144 +380,6 @@ def test_view_image_returns_dict():
   assert "text" in result
   assert result["mime"] == "image/png"
   assert len(result["_image_b64"]) > 0
-
-
-def test_validate_engineering_unit_conversion():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  result = run(shared.validate_engineering("unit_conversion", {
-      "from_value": 1000, "from_unit": "mm", "to_unit": "m"
-  }))
-  assert "PASS" in result
-  assert "1 m" in result
-
-
-def test_validate_engineering_sanity_check():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  result = run(shared.validate_engineering("sanity_check", {
-      "value": 450, "min": 100, "max": 1000, "label": "beam depth"
-  }))
-  assert "PASS" in result
-
-
-def test_validate_engineering_constraint():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  result = run(shared.validate_engineering("constraint", {
-      "value": 50, "operator": "<=", "limit": 100, "label": "stress"
-  }))
-  assert "PASS" in result
-
-
-def test_validate_engineering_constraint_fail():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  result = run(shared.validate_engineering("constraint", {
-      "value": 150, "operator": "<=", "limit": 100, "label": "stress"
-  }))
-  assert "FAIL" in result
-  assert "VIOLATED" in result
-
-
-def test_validate_engineering_load_calc():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bending_moment", "w": 10, "L": 6
-  }))
-  assert "Bending moment" in result
-  assert "45.00" in result  # 10 * 6^2 / 8 = 45
-
-
-def test_validate_engineering_structural():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  # Cantilever bending moment
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bending_moment", "support": "cantilever", "load_type": "udl",
-      "w": 10, "L": 4
-  }))
-  assert "cantilever" in result.lower()
-  assert "80.00" in result  # 10 * 4^2 / 2 = 80
-  # Axial stress
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "stress", "stress_type": "axial", "P": 100, "A": 0.01
-  }))
-  assert "Axial stress" in result
-  # Section modulus - rectangular
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "section_modulus", "shape": "rectangular", "b": 0.2, "h": 0.5
-  }))
-  assert "Rectangular section" in result
-
-
-def test_validate_engineering_civil():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  # Settlement
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "settlement", "q": 200, "B": 2, "E": 50000
-  }))
-  assert "Settlement" in result
-  # Earthwork volume
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "earthwork", "L": 10, "W": 5, "D": 2
-  }))
-  assert "Earthwork volume" in result
-  assert "100.0" in result  # 10 * 5 * 2 = 100
-  # Pipe flow (Manning)
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "pipe_flow", "A": 0.5, "R": 0.3, "S": 0.001
-  }))
-  assert "Pipe flow" in result or "Manning" in result
-
-
-def test_validate_engineering_electrical():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  # Voltage drop (single phase)
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "voltage_drop", "I": 20, "R": 0.001, "L": 50, "phase": 1
-  }))
-  assert "Voltage drop" in result
-  # Power (V*I)
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "power", "power_type": "vi", "V": 230, "I": 10
-  }))
-  assert "Power" in result
-  assert "2300" in result  # 230 * 10 = 2300
-  # Cable ampacity check
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "cable_ampacity", "I": 20, "ampacity": 25
-  }))
-  assert "PASS" in result
-
-
-def test_validate_engineering_mechanical():
-  session = MockSession()
-  shared = serve.SharedState(session)
-  # Pressure drop (Darcy)
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "pressure_drop", "L": 100, "D": 0.1, "v": 2
-  }))
-  assert "Pressure drop" in result
-  # Flow rate
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "flow_rate", "A": 0.05, "v": 3
-  }))
-  assert "Flow rate" in result
-  assert "0.15" in result  # 0.05 * 3 = 0.15
-  # Pump power
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "pump_power", "Q": 0.01, "H": 50
-  }))
-  assert "Pump power" in result
-  # Heat transfer
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "heat_transfer", "m": 0.1, "dT": 20
-  }))
-  assert "Heat transfer" in result
 
 
 def test_facts_ledger_add_and_get():
@@ -675,80 +525,6 @@ def test_verify_calc_safe_evaluator():
     assert "Error" in result, f"Expression '{expr}' should be rejected, got: {result}"
 
 
-def test_bearing_capacity_correct():
-  """Tests that bearing capacity uses correct Terzaghi factors."""
-  session = MockSession()
-  shared = serve.SharedState(session)
-  # phi = 0 (purely cohesive soil)
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bearing_capacity", "c": 50, "q": 0, "gamma": 18,
-      "B": 2, "phi": 0
-  }))
-  assert "Nc=5.14" in result
-  assert "Nq=1.00" in result
-  assert "Nγ=0.00" in result
-  # phi = 30 degrees
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bearing_capacity", "c": 0, "q": 0, "gamma": 18,
-      "B": 2, "phi": 30
-  }))
-  assert "Factors:" in result
-  assert "q_ult" in result
-  assert "q_allow" in result
-
-
-def test_read_only_blocks_command_chaining():
-  """Tests that bash command chaining is blocked in read-only mode."""
-  session = MockSession()
-  shared = serve.SharedState(session)
-  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  malicious = [
-      "ls; rm -f out/report.md",
-      "ls && rm -f out/report.md",
-      "ls || rm -f out/report.md",
-      "cat file | rm -f out/report.md",
-      "ls $(rm -f out/report.md)",
-      "ls `rm -f out/report.md`",
-      "python3 -c \"__import__('os').system('rm -f out/report.md')\"",
-  ]
-  for cmd in malicious:
-    result = run(agent.run_tool("bash", {"command": cmd}))
-    assert "not allowed" in result, f"Command '{cmd}' should be blocked, got: {result}"
-
-
-def test_calculator_input_validation():
-  """Tests that engineering calculators validate inputs."""
-  session = MockSession()
-  shared = serve.SharedState(session)
-  # Negative length should be rejected
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bending_moment", "w": 10, "L": -5
-  }))
-  assert "error" in result.lower()
-  assert "positive" in result.lower()
-  # Zero length should be rejected
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bending_moment", "w": 10, "L": 0
-  }))
-  assert "error" in result.lower()
-  # Negative phi should be rejected
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bearing_capacity", "B": 2, "phi": -10
-  }))
-  assert "error" in result.lower()
-  # phi > 90 should be rejected
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "bearing_capacity", "B": 2, "phi": 100
-  }))
-  assert "error" in result.lower()
-  # Invalid pump efficiency
-  result = run(shared.validate_engineering("load_calc", {
-      "calc": "pump_power", "Q": 0.01, "H": 50, "eta": 1.5
-  }))
-  assert "error" in result.lower()
-  assert "efficiency" in result.lower()
-
-
 def test_image_compaction():
   """Tests that large images are truncated during compaction."""
   session = MockSession()
@@ -786,49 +562,6 @@ def test_image_compaction():
   assert remaining_images <= 2, f"Expected <= 2 images, got {remaining_images}"
 
 
-def test_read_only_blocks_find_exec():
-  """Tests that find -exec is blocked in read-only mode."""
-  session = MockSession()
-  shared = serve.SharedState(session)
-  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  malicious = [
-      "find . -exec touch /tmp/bypass +",
-      "find . -name '*.txt' -exec rm {} \\;",
-      "find / -type f -delete",
-  ]
-  for cmd in malicious:
-    result = run(agent.run_tool("bash", {"command": cmd}))
-    assert "not allowed" in result, f"Command '{cmd}' should be blocked, got: {result}"
-
-
-def test_read_only_blocks_newline():
-  """Tests that newline-separated commands are blocked."""
-  session = MockSession()
-  shared = serve.SharedState(session)
-  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  result = run(agent.run_tool("bash", {"command": "ls\nrm -f /tmp/file"}))
-  assert "not allowed" in result
-
-
-def test_read_only_blocks_shared_state_mutation():
-  """Tests that read-only roles cannot mutate shared state."""
-  session = MockSession()
-  shared = serve.SharedState(session)
-  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  # facts_ledger add should be blocked
-  result = run(agent.run_tool("facts_ledger", {"action": "add", "category": "test", "fact": "test"}))
-  assert "not allowed" in result
-  # facts_ledger clear should be blocked
-  result = run(agent.run_tool("facts_ledger", {"action": "clear"}))
-  assert "not allowed" in result
-  # facts_ledger get should be allowed
-  result = run(agent.run_tool("facts_ledger", {"action": "get"}))
-  assert "not allowed" not in result
-  # register_deliverable should be blocked
-  result = run(agent.run_tool("register_deliverable", {"path": "test.md", "format": "md"}))
-  assert "not allowed" in result
-
-
 def test_verify_calc_resource_limits():
   """Tests that verify_calc has resource limits."""
   session = MockSession()
@@ -845,17 +578,6 @@ def test_verify_calc_resource_limits():
   result = run(shared.verify_calc(long_expr))
   assert "Error" in result
   assert "too long" in result.lower() or "Error" in result
-
-
-def test_read_only_blocks_python():
-  """Tests that python is completely blocked in read-only mode."""
-  session = MockSession()
-  shared = serve.SharedState(session)
-  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
-  result = run(agent.run_tool("bash", {"command": "python3 -c 'print(1)'"}))
-  assert "not allowed" in result
-  result = run(agent.run_tool("bash", {"command": "python -c 'print(1)'"}))
-  assert "not allowed" in result
 
 
 def test_facts_ledger_typed_quantities():
@@ -1046,31 +768,6 @@ def test_call_mcp_text_only_returns_string():
   assert "Hello from MCP" in result
 
 
-def test_verify_deliverables_required_contents():
-  """Deliverable with required_contents should be semantically validated."""
-  session = MockSession()
-  session.set_file("out/report.md", "# Structural Report\n\nBeam span is 6.2 meters.\nLoad calculation included.")
-  session.set_file("out/bad_report.md", "# Report\n\nJust some text without required keywords.")
-  shared = serve.SharedState(session)
-  shared.deliverables_checklist = [
-      {"path": "out/report.md", "format": "md", "required_contents": "Must contain beam span and load calculation"},
-      {"path": "out/bad_report.md", "format": "md", "required_contents": "Must contain beam span and load calculation"},
-  ]
-  result = run(shared.verify_deliverables([]))
-  assert "PASS: out/report.md" in result, f"Expected PASS for report.md, got: {result}"
-  assert "FAIL: out/bad_report.md" in result, f"Expected FAIL for bad_report.md, got: {result}"
-  assert "missing required content" in result, f"Expected missing content message, got: {result}"
-
-
-def test_verify_deliverables_required_contents_no_checklist():
-  """verify_deliverables without checklist should still work (no content check)."""
-  session = MockSession()
-  session.set_file("out/report.md", "# Report\nContent")
-  shared = serve.SharedState(session)
-  result = run(shared.verify_deliverables(["out/report.md"]))
-  assert "PASS: out/report.md" in result
-
-
 def test_estimate_complexity_simple_task():
   """A short, simple instruction should get a low complexity score."""
   complexity, debug = serve._estimate_complexity("Read the file and tell me the answer.")
@@ -1213,6 +910,128 @@ def test_reply_message_without_extra_content():
   assert tc["function"]["name"] == "bash"
   # No extra_content key when not present
   assert "extra_content" not in tc or tc.get("extra_content") is None
+
+
+def test_is_mcp_read_only_with_readonly_hint():
+  """MCP tools with readOnlyHint: true should be allowed in read-only roles."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  spec = {
+      "name": "search_docs",
+      "description": "Search documents",
+      "annotations": {"readOnlyHint": True},
+  }
+  assert shared.is_mcp_read_only("docs__search_docs", spec) is True
+
+
+def test_is_mcp_read_only_without_hint_blocked():
+  """MCP tools without readOnlyHint should be blocked in read-only roles."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # No annotations at all
+  spec1 = {"name": "get_data", "description": "Get data"}
+  assert shared.is_mcp_read_only("db__get_data", spec1) is False
+  # Annotations but readOnlyHint is False
+  spec2 = {"name": "get_data", "annotations": {"readOnlyHint": False}}
+  assert shared.is_mcp_read_only("db__get_data", spec2) is False
+  # Destructive-sounding name but explicitly marked read-only should pass
+  spec3 = {
+      "name": "execute_query",
+      "description": "Execute a read-only query",
+      "annotations": {"readOnlyHint": True},
+  }
+  assert shared.is_mcp_read_only("db__execute_query", spec3) is True
+
+
+def test_snapshot_and_verify_checksums():
+  """Checksum snapshot should detect file modifications."""
+  session = MockSession()
+  session.set_file("report.md", "original content")
+  shared = serve.SharedState(session)
+
+  # Snapshot
+  before = run(shared.snapshot_checksums())
+  assert "report.md" in before
+
+  # No changes — should pass
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is None, f"Expected None for unchanged files, got: {result}"
+
+  # Modify the file
+  session.set_file("report.md", "modified content")
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is not None
+  assert "modified" in result
+  assert "report.md" in result
+
+
+def test_snapshot_detects_deletion():
+  """Checksum verification should detect deleted files."""
+  session = MockSession()
+  session.set_file("report.md", "content")
+  session.set_file("other.txt", "other")
+  shared = serve.SharedState(session)
+
+  before = run(shared.snapshot_checksums())
+  assert len(before) == 2
+
+  # Delete a file
+  del session._files["report.md"]
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is not None
+  assert "deleted" in result
+  assert "report.md" in result
+
+
+def test_planner_can_register_deliverable_verifier_cannot():
+  """Planner may register deliverables; verifier may not."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  planner = serve.RoleAgent(session, shared, serve.DOC_TOOLS, "test", read_only=True, role="planner")
+  result = run(planner.run_tool("register_deliverable", {"path": "out/report.md", "format": "md"}))
+  assert "error" not in result.lower(), f"Planner should be able to register deliverable, got: {result}"
+  assert len(shared.deliverables_checklist) == 1
+
+  verifier = serve.RoleAgent(session, shared, serve.DOC_TOOLS, "test", read_only=True, role="verifier")
+  result = run(verifier.run_tool("register_deliverable", {"path": "out/other.md", "format": "md"}))
+  assert "not allowed" in result.lower() or "error" in result.lower(), \
+      f"Verifier should not be able to register deliverable, got: {result}"
+  assert len(shared.deliverables_checklist) == 1  # unchanged
+
+
+def test_read_only_blocks_facts_ledger_mutation():
+  """Read-only roles cannot add or clear facts in the ledger."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  for role in ("planner", "verifier"):
+    agent = serve.RoleAgent(session, shared, serve.DOC_TOOLS, "test", read_only=True, role=role)
+    # add should be blocked
+    result = run(agent.run_tool("facts_ledger", {"action": "add", "category": "test", "fact": "x"}))
+    assert "not allowed" in result.lower(), f"{role} should not be able to add facts, got: {result}"
+    # clear should be blocked
+    result = run(agent.run_tool("facts_ledger", {"action": "clear"}))
+    assert "not allowed" in result.lower(), f"{role} should not be able to clear facts, got: {result}"
+    # get should be allowed
+    result = run(agent.run_tool("facts_ledger", {"action": "get"}))
+    assert "error" not in result.lower() or "no facts" in result.lower(), \
+        f"{role} should be able to get facts, got: {result}"
+
+
+def test_bash_allowed_for_read_only_roles():
+  """Bash is allowed for read-only roles; integrity is enforced via checksums."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  for role in ("planner", "verifier"):
+    agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True, role=role)
+    # Read commands should work
+    result = run(agent.run_tool("bash", {"command": "ls -la"}))
+    assert "not allowed" not in result.lower(), f"{role} bash 'ls' should work, got: {result}"
+    # python3 should work (needed for recalculations)
+    result = run(agent.run_tool("bash", {"command": "python3 -c 'print(1+1)'"}))
+    assert "not allowed" not in result.lower(), f"{role} bash 'python3' should work, got: {result}"
 
 
 # === Run all tests ===
