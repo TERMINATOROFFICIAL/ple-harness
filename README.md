@@ -1,47 +1,67 @@
-# minimal: a short tool-calling loop on Gemini 3.8 Flash
+# ple-harness-v1: Enhanced tool-calling harness for PLE
 
-The smallest complete harness in this repository (under 250 lines of code in
-`serve.py`, built on `taskbridge.py`) and the easiest starting point for a
-custom agent. It calls the Google-sponsored `google-cloud/gemini-3.8-flash`
-model, so it needs no API key.
+An upgraded version of the `minimal` starter harness with MCP support, advanced
+file tools, and context management. Built for the Physical-Engineering's Last
+Exam (PLE) competition.
 
-## How it works
+## Features
 
-`solve(session)` in `serve.py` implements the entire agent loop:
+### Core Tools
+- **bash** — Run shell commands in the task container (with timeout control)
+- **read_file** — Read text files, with binary file detection
+- **write_file** — Create/overwrite files, with `append` support for large files
+- **edit_file** — Precise text replacement (requires unique match or `replace_all`)
 
-1. Sends a concise system prompt, the task instruction, and three tools (`bash`, `read_file`, and `write_file`).
-2. Executes each tool call inside the task container via `session.exec`,
-   `session.read_file`, or `session.write_file`, and returns the output to the
-   model along with the remaining task time in minutes.
-3. When the model responds without calling a tool, that response becomes
-   `final_message`. If a response is empty or truncated at the token limit, the
-   loop nudges the model to continue (up to `MAX_NUDGES = 3` times) and
-   concatenates truncated replies.
-4. Four minutes before the task deadline (`WRAP_UP_SEC`), any in-flight model call is cancelled and the model is asked for its final summary with `tool_choice="none"`.
-5. Transient API failures (`429`, `5xx`, or dropped connections) are logged and retried with backoff (`RETRY_WAITS`, 5 seconds to 2 minutes, stopping before the wrap-up deadline) without polluting the conversation history. If the endpoint returns a `400` context-length error, the older half of long tool outputs is trimmed to the first 1,000 characters (`CUT_KEEP`) and the call is retried.
+### MCP Support
+- **mcp_find** — Discover task-specific tools by name or description
+- **mcp_call** — Invoke MCP tools (documents, spreadsheets, email, CAD, etc.)
+- Automatic catalog of available MCP servers in the system prompt
 
-Every non-empty text response updates `session.final_message` so `taskbridge`
-still sends the latest summary if the task is cancelled. Token usage is reported
-after each call via `session.usage`. Assistant messages are appended via
-`model_dump()` so provider-specific fields (like Gemini's thought signatures)
-are preserved across turns.
+### Context Management
+- **Context compaction** — When the conversation exceeds `COMPACT_AT_TOKENS`
+  (default 120K), old tool results are truncated, then older turns are
+  summarized by the model into concise notes
+- **Intelligent truncation** — Tool results are middle-truncated at 20K chars
+  to preserve both beginning and end
+- **Unread result protection** — Compaction never truncates tool results the
+  model hasn't seen yet
+
+### Reliability
+- **Deadline awareness** — Wrap-up starts 4 minutes before task timeout
+- **Retry with backoff** — Transient errors (429, 5xx, timeouts) retried with
+  exponential backoff (5s → 120s)
+- **Context-full recovery** — On context-length errors, automatically compacts
+  and retries
+- **Token usage reporting** — All usage reported to the evaluator
+- ** Claude prompt caching** — Automatic cache markers for Claude models
+
+### Engineering Workflow
+The system prompt guides the model to:
+- Read the full task and explore files before acting
+- Compute with code (python3), not by hand
+- Write deliverables early, then improve
+- Produce real binary formats (docx, xlsx, pdf) via code
+- Verify deliverables before finishing
+- Provide a clear final summary with file paths
+
+## Configuration
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call |
+| `COMPACT_AT_TOKENS` | `120000` | Prompt token threshold for compaction |
+| `REASONING_EFFORT` | `max`/`high` | Reasoning level (auto-detected per model) |
+
+## Files
 
 | File | Purpose |
-|---|---|
-| `serve.py` | Agent loop and tool definitions |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
+|------|---------|
+| `serve.py` | Agent loop, tools, MCP, context management |
+| `taskbridge.py` | Serve protocol implementation |
 | `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
+| `submission.yaml` | Model declaration and build configuration |
 
-## Customizing
+## Model
 
-Because the OpenAI SDK reads `OPENAI_BASE_URL` and `OPENAI_API_KEY` (which the evaluator sets for every model), you can switch to any model in [`docs/models.md`](../../docs/models.md) just by changing `model_api` in `submission.yaml`.
-
-- For models with smaller context windows, set a lower `MAX_OUTPUT_TOKENS` (default `32000`) under `env:` in `submission.yaml`.
-- To try it locally without a Google Cloud project for `kit/model_proxy`, set
-  `model_api: gemini/gemini-3.8-flash` and put `GEMINI_API_KEY` in your
-  environment or `--env-file`. That entry runs locally only; submit it with a
-  `google-cloud/<id>` model.
-- See the [Kaggle competition page](https://www.kaggle.com/competitions/physical-engineerings-last-exam) for rules on generating `artifacts/` with a different model before you submit.
-
-To keep the code minimal, this starter omits task MCP tools (so `kit check` prints a warning at the `mcp` stage), streaming, and compaction into notes (it only cuts old tool results once the context is full). See [`custom-openai`](../custom-openai/) for a full harness with those features, or [`plan-verify`](../plan-verify/) for a multi-role planner/worker/verifier loop built on `minimal`.
+Configured for `google-cloud/gemini-3.8-flash`. Can be switched to any
+Google-sponsored model by updating `model_api` in `submission.yaml`.
