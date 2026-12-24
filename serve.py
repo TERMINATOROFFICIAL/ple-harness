@@ -1279,7 +1279,10 @@ class SharedState:
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("exit_code") == 0:
       return result.get("output", "(no output)")
-    return f"error: {result.get('output', 'PDF parsing failed')}"
+    output = result.get("output", "")
+    if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
+      return "error: pypdf is not installed in the task container. Use bash with pdftotext or install pypdf."
+    return f"error: {output or 'PDF parsing failed'}"
 
   async def read_docx(self, path: str) -> str:
     """Extracts text from a Word document using python3 in the task container.
@@ -1298,7 +1301,10 @@ class SharedState:
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("exit_code") == 0:
       return result.get("output", "(empty document)") or "(empty document)"
-    return f"error: {result.get('output', 'docx parsing failed')}"
+    output = result.get("output", "")
+    if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
+      return "error: python-docx is not installed in the task container. Use bash with unzip or install python-docx."
+    return f"error: {output or 'docx parsing failed'}"
 
   async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
     """Extracts data from an Excel spreadsheet using python3 in the task container.
@@ -1337,7 +1343,10 @@ class SharedState:
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("exit_code") == 0:
       return result.get("output", "(empty spreadsheet)")
-    return f"error: {result.get('output', 'xlsx parsing failed')}"
+    output = result.get("output", "")
+    if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
+      return "error: openpyxl is not installed in the task container. Use bash with unzip or install openpyxl."
+    return f"error: {output or 'xlsx parsing failed'}"
 
   async def view_image(self, path: str, page: int = 1) -> dict | str:
     """Loads an image for multimodal viewing.
@@ -1374,7 +1383,10 @@ class SharedState:
               "mime": "image/png",
               "text": f"Rendered PDF page {page} of {path} (150 DPI). Image follows.",
           }
-        return f"Could not render PDF page {page}. Error: {result.get('output', 'Unknown')}"
+        output = result.get("output", "")
+        if "ModuleNotFoundError" in output or "No module named" in output or "ImportError" in output:
+          return "error: PyMuPDF (fitz) is not installed in the task container. Cannot render PDF pages."
+        return f"Could not render PDF page {page}. Error: {output or 'Unknown'}"
 
       # For image files, read directly
       data = await self.session.read_file(full_path)
@@ -2144,6 +2156,33 @@ async def solve(session: taskbridge.Session) -> str:
   """
   total = session.time_left()
 
+  # Adaptive time budgeting based on task complexity
+  # Analyze the task instruction to estimate complexity
+  instruction = session.instruction
+  instruction_len = len(instruction)
+  
+  # Count potential deliverables mentioned in the instruction
+  deliverable_keywords = ["deliverable", "report", "memo", "spreadsheet", "drawing", 
+                          "model", "calculation", "specification", "package", 
+                          "workbook", "document", "file"]
+  deliverable_count = sum(1 for kw in deliverable_keywords if kw in instruction.lower())
+  
+  # Count disciplines mentioned
+  discipline_keywords = ["structural", "civil", "electrical", "mechanical",
+                          "beam", "foundation", "cable", "hvac", "pipe", "duct"]
+  discipline_count = sum(1 for kw in discipline_keywords if kw in instruction.lower())
+  
+  # Complexity score: 0-1 scale
+  complexity = min(1.0, (instruction_len / 2000) * 0.3 + deliverable_count * 0.2 + discipline_count * 0.15)
+  
+  # Adaptive shares based on complexity:
+  # - Simple tasks: less planning (5%), more working time, standard check (20%)
+  # - Complex tasks: more planning (15%), more verification (35%)
+  plan_share = 0.05 + complexity * 0.10  # 5% to 15%
+  check_share = 0.20 + complexity * 0.15  # 20% to 35%
+  
+  await session.log(f"Task complexity: {complexity:.2f}, plan_share={plan_share:.2f}, check_share={check_share:.2f}")
+  
   def until(share):
     """Computes remaining seconds when share of total time is left."""
     return 0 if total is None else total * share
@@ -2195,24 +2234,24 @@ async def solve(session: taskbridge.Session) -> str:
   # Phase 1: Planner (read-only)
   planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True)
   await planner.setup(mcp_section)
-  plan = await planner.run(until(1 - PLAN_SHARE))
+  plan = await planner.run(until(1 - plan_share))
   await session.log(f"plan: {plan[:1000]}")
 
   # Phase 2: Worker (all tools)
   worker = RoleAgent(session, shared, worker_tools, WORKER)
   await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}")
-  summary = await worker.run(until(CHECK_SHARE), final=True)
+  summary = await worker.run(until(check_share), final=True)
 
   # Phase 3: Verifier + fix rounds
   verification_status = "NOT_VERIFIED"  # Track verification state
   for _ in range(MAX_FIX_ROUNDS):
-    if not time_for(until(CHECK_SHARE / 2)):
+    if not time_for(until(check_share / 2)):
       break
     verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True)
     checklist_summary = shared.get_deliverables_summary()
     review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
-    verdict = await verifier.run(until(CHECK_SHARE / 2))
+    verdict = await verifier.run(until(check_share / 2))
     await session.log(f"verifier: {verdict[:1000]}")
     # FAIL-CLOSED: only explicit "PASS" (any case, optional Markdown) means no gaps.
     # Empty, timed-out, or error verdicts are treated as gaps requiring fixes.
