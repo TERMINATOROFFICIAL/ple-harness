@@ -353,6 +353,21 @@ def test_read_only_allows_bash_read():
   assert "error" not in result.lower() or "Simulated" in result
 
 
+def test_view_image_returns_dict():
+  session = MockSession()
+  # Set up a PNG file
+  png_data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+  session.set_file("test.png", png_data)
+  shared = serve.SharedState(session)
+  result = run(shared.view_image("test.png"))
+  assert isinstance(result, dict)
+  assert "content" in result
+  assert len(result["content"]) == 2
+  assert result["content"][0]["type"] == "text"
+  assert result["content"][1]["type"] == "image_url"
+  assert "data:image/png;base64," in result["content"][1]["image_url"]["url"]
+
+
 # === Test document tools ===
 
 def test_read_pdf_uses_exec():

@@ -22,6 +22,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import posixpath
@@ -118,7 +119,17 @@ MCP_CATALOG = """
 The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call to run it.
 {catalog}"""
 
-SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you continue without them: what the task requires, what you found in the files, every file you created or changed (with its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you continue without them. You MUST preserve these categories of information exactly:
+
+1. DELIVERABLES: every file path created or modified, its format, and its current state
+2. ENGINEERING FACTS: all measurements, dimensions, quantities, and their units (e.g., 'beam depth = 450mm', 'load = 12.5 kN/m')
+3. CONSTRAINTS: all hard constraints, safety requirements, and code references mentioned
+4. COMPUTED RESULTS: all calculated values with units and the formulas used
+5. ASSUMPTIONS: any assumptions made and their justification
+6. FINDINGS: key discoveries from files, drawings, or documents
+7. REMAINING WORK: what still needs to be done
+
+Be specific and preserve exact numbers and units. Do not generalize or round values."""
 
 
 def tool(name, description, required, **properties):
@@ -226,6 +237,13 @@ DOC_TOOLS = [
             "items": {"type": "string"},
             "description": "List of file paths to verify",
         },
+    ),
+    tool(
+        "view_image",
+        "View an image file (PNG, JPEG, GIF, WebP) or render a PDF page as an image. Returns the image for visual inspection. Supports multimodal models.",
+        ["path"],
+        path={"type": "string", "description": "Path to the image file or PDF"},
+        page={"type": "integer", "description": "For PDFs: page number to render (1-indexed, default 1)"},
     ),
 ]
 
@@ -522,6 +540,7 @@ class RoleAgent:
           "read_docx": self.shared.read_docx,
           "read_xlsx": self.shared.read_xlsx,
           "check_deliverables": self.shared.verify_deliverables,
+          "view_image": self.shared.view_image,
       }.get(name)
       if handler:
         if self.read_only:
@@ -538,7 +557,11 @@ class RoleAgent:
             for pattern in write_patterns:
                 if re.search(pattern, cmd):
                   return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode"
-        return clip(await handler(**args))
+        result = await handler(**args)
+        if isinstance(result, dict) and "content" in result:
+          # Image content result - return as-is for message formatting
+          return result
+        return clip(result)
       if name in self.shared.mcp_tools:
         if self.read_only:
           return f"error: MCP tools are not allowed in read-only mode"
@@ -654,6 +677,9 @@ class RoleAgent:
               else args
           )
           call_id = call["id"] or f"call_{idx}"
+          # Handle dict results (image content) vs string results
+          if isinstance(result, dict) and "content" in result:
+            return {"role": "tool", "tool_call_id": call_id, "content": result["content"]}
           return {"role": "tool", "tool_call_id": call_id, "content": result}
 
       tasks = [
@@ -844,6 +870,68 @@ class SharedState:
     if result.get("exit_code") == 0:
       return result.get("output", "(empty spreadsheet)")
     return f"error: {result.get('output', 'xlsx parsing failed')}"
+
+  async def view_image(self, path: str, page: int = 1) -> dict | str:
+    """Returns image content for multimodal models.
+
+    Reads an image file or renders a PDF page, returning base64-encoded
+    image data in a format the model can process visually.
+
+    Returns:
+      Dict with 'content' list containing text and/or image_url parts,
+      or a text error message.
+    """
+    full_path = self.path(path)
+    try:
+      # Check file type
+      result = await self.session.exec(f"file {shlex.quote(full_path)}")
+      file_info = result.get("output", "")
+
+      if ".pdf" in full_path.lower() or "PDF" in file_info:
+        # Render PDF page using python3 in task container
+        script = (
+            "import sys, base64; "
+            "from pypdf import PdfReader; "
+            f"r = PdfReader('{full_path}'); "
+            f"page = r.pages[{page - 1}]; "
+            "imgs = page.images; "
+            "print(base64.b64encode(imgs[0].data).decode() if imgs else 'NO_IMAGE')"
+        )
+        cmd = f"python3 -c {shlex.quote(script)}"
+        result = await self.session.exec(cmd, timeout_sec=60)
+        b64 = result.get("output", "").strip()
+        if b64 and b64 != "NO_IMAGE" and result.get("exit_code") == 0:
+          return {
+              "content": [
+                  {"type": "text", "text": f"Rendered PDF page {page} of {path}:"},
+                  {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+              ]
+          }
+        return f"Could not extract image from PDF page {page}. The page may be vector-based. Try read_pdf for text."
+
+      # For image files, read directly
+      data = await self.session.read_file(full_path)
+      # Detect image type from magic bytes
+      if data[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+      elif data[:3] == b"\xff\xd8\xff":
+        mime = "image/jpeg"
+      elif data[:6] in (b"GIF87a", b"GIF89a"):
+        mime = "image/gif"
+      elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        mime = "image/webp"
+      else:
+        return f"Unsupported image format: {file_info}"
+
+      b64 = base64.b64encode(data).decode()
+      return {
+          "content": [
+              {"type": "text", "text": f"Image: {path} ({mime}, {len(data)} bytes):"},
+              {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+          ]
+      }
+    except Exception as exc:
+      return f"error viewing image: {type(exc).__name__}: {exc}"
 
   async def call_mcp(self, tool_name: str, arguments: dict) -> str:
     """Calls an MCP tool and formats the result as text."""
