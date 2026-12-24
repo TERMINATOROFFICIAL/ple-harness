@@ -630,26 +630,41 @@ class RoleAgent:
         m["content"] = self._truncate_content(content)
         cuts.append(n)
     # Also handle large image content in user messages
-    # Keep the 2 most recent images, truncate older ones
+    # Normal mode: keep 2 most recent images, truncate older ones >50K chars
+    # Emergency mode: keep only 1 most recent image, truncate all others
+    #                 regardless of size (last resort for context overflow)
     image_messages = [
         (n, m) for n, m in enumerate(self.messages)
         if m["role"] == "user" and isinstance(m.get("content"), list)
         and any(p.get("type") == "image_url" for p in m["content"] if isinstance(p, dict))
     ]
-    # Keep 2 most recent images, truncate older ones
-    for n, m in image_messages[:-2]:
+    keep_images = 1 if emergency else 2
+    size_threshold = 10000 if emergency else 50000
+    for n, m in image_messages[:-keep_images] if len(image_messages) > keep_images else []:
         content = m.get("content")
         size = self._content_size(content)
-        if size > 50000:  # Only truncate large images (>50K chars ≈ 37K tokens)
+        if size > size_threshold:
             new_content = []
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     new_content.append({
                         "type": "text",
-                        "text": "[Previous image removed to save context. Re-run view_image if needed.]",
+                        "text": "[Image removed to save context. Re-run view_image if needed.]",
                     })
                 else:
                     new_content.append(part)
+            m["content"] = new_content
+            cuts.append(n)
+    # In emergency mode, if still too large, also truncate the most recent image
+    if emergency and not cuts and image_messages:
+        n, m = image_messages[-1]
+        content = m.get("content")
+        if self._content_size(content) > 5000:
+            new_content = [
+                {"type": "text", "text": "[Most recent image removed in emergency compaction. Re-run view_image if needed.]"}
+                if isinstance(part, dict) and part.get("type") == "image_url" else part
+                for part in content
+            ]
             m["content"] = new_content
             cuts.append(n)
     if cuts:
@@ -920,7 +935,53 @@ class RoleAgent:
         })
         continue
       nudges, head = 0, ""
-      # Execute independent tool calls in parallel (max 8 concurrent, matching evaluator cap)
+      # Execute tool calls with write-dependency awareness.
+      # Read-only calls run in parallel (max 8 concurrent).
+      # Write calls targeting the same file are serialized to prevent races.
+      WRITE_TOOLS = {"write_file", "edit_file"}
+
+      def _write_target(name, args):
+        """Returns the target file path for write tools, or None."""
+        if not isinstance(args, dict):
+          return None
+        if name in ("write_file", "edit_file"):
+          return args.get("path", "")
+        return None
+
+      # Partition indexed calls into dependency groups:
+      # - Group 0: all read-only calls (run in parallel)
+      # - Subsequent groups: write calls, grouped by target path
+      # Calls within a group run in parallel; groups run sequentially.
+      indexed_calls = list(enumerate(zip(reply.calls.values(), arguments)))
+      read_calls = []  # (orig_idx, call, args)
+      write_groups: dict[str, list] = {}  # target_path -> [(orig_idx, call, args)]
+      other_calls = []  # bash with writes, MCP, etc.
+
+      for orig_idx, (call, args) in indexed_calls:
+        name = call["name"]
+        target = _write_target(name, args)
+        if target:
+          write_groups.setdefault(target, []).append((orig_idx, call, args))
+        elif name in WRITE_TOOLS:
+          other_calls.append((orig_idx, call, args))
+        elif name == "bash" and isinstance(args, dict):
+          cmd = args.get("command", "")
+          if re.search(r"\b(rm|mv|cp|touch|mkdir|tee)\b", cmd) or re.search(r"[^&]>>?\s*[^&]", cmd):
+            other_calls.append((orig_idx, call, args))
+          else:
+            read_calls.append((orig_idx, call, args))
+        else:
+          read_calls.append((orig_idx, call, args))
+
+      # Build execution plan: reads first (parallel), then each write group
+      # sequentially, then other potentially-conflicting calls sequentially.
+      execution_plan = []
+      if read_calls:
+        execution_plan.append(read_calls)
+      for target, group in write_groups.items():
+        execution_plan.append(group)
+      execution_plan.extend([[c] for c in other_calls])
+
       semaphore = asyncio.Semaphore(8)
 
       async def execute_call(call, args, idx):
@@ -948,11 +1009,20 @@ class RoleAgent:
             return ({"role": "tool", "tool_call_id": call_id, "content": result["content"]}, None)
           return ({"role": "tool", "tool_call_id": call_id, "content": result}, None)
 
-      tasks = [
-          execute_call(call, args, len(self.messages) + i)
-          for i, (call, args) in enumerate(zip(reply.calls.values(), arguments))
-      ]
-      results = await asyncio.gather(*tasks, return_exceptions=True)
+      # Execute each group sequentially; within a group, run in parallel
+      all_results = {}  # orig_idx -> result
+      base_idx = len(self.messages)
+      for group in execution_plan:
+        tasks = [
+            execute_call(call, args, base_idx + orig_idx)
+            for orig_idx, call, args in group
+        ]
+        group_results = await asyncio.gather(*tasks, return_exceptions=True)
+        for (orig_idx, call, args), result in zip(group, group_results):
+          all_results[orig_idx] = result
+
+      # Reassemble results in original call order
+      results = [all_results[i] for i in range(len(indexed_calls))]
       # Collect all tool messages first, then image messages at the end
       # This ensures valid conversation order: all tool results for the
       # assistant's tool_calls must come before any user messages
