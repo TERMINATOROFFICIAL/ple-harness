@@ -46,10 +46,10 @@ Three-role plan-verify loop:
 ### Validation
 | Tool | Description |
 |------|-------------|
-| `check_deliverables` | Verify files exist, non-empty, readable |
+| `check_deliverables` | Verify files exist, non-empty, format-valid, and contain required content |
 | `validate_engineering` | Deterministic engineering calculations |
 | `validate_cad` | DXF/IFC geometry validation |
-| `verify_calc` | Evaluate Python expressions for recalculation |
+| `verify_calc` | Safe AST-based expression evaluation (no arbitrary code execution) |
 
 ### Engineering
 | Tool | Description |
@@ -62,7 +62,7 @@ Three-role plan-verify loop:
 |------|-------------|
 | Direct exposure | Small catalogs exposed as native functions |
 | `mcp_find` | Search MCP tools by intent (synonym-aware) |
-| `mcp_call` | Invoke MCP tools |
+| `mcp_call` | Invoke MCP tools (handles text, images, resources) |
 
 ## validate_engineering Calculations
 
@@ -94,12 +94,15 @@ Three-role plan-verify loop:
 
 - **Streaming** with deadline-aware cutoff
 - **Parallel tool execution** (max 8 concurrent, semaphore-limited)
-- **Context compaction** with protected engineering facts
+- **Context compaction** with protected engineering facts and image-aware truncation
 - **Model-adaptive threshold** based on learned context window
 - **Emergency mode** for oversized unread results
 - **Retry with backoff** (5s → 120s)
 - **Fail-closed verification** (empty/timeout ≠ PASS)
-- **Read-only enforcement** for planner/verifier (allowlist)
+- **Read-only enforcement** for planner/verifier (allowlist + operator blocking)
+- **Adaptive time budgeting** based on weighted task-complexity analysis
+- **MCP image passthrough** — images from MCP servers reach the model
+- **Semantic deliverable validation** — checks required content, not just existence
 
 ## Facts Ledger
 
@@ -132,7 +135,11 @@ The planner can register expected deliverables:
 ```
 
 The verifier checks ALL registered deliverables, not just those the
-model mentions.
+model mentions. Validation includes:
+- File existence and non-emptiness
+- Format integrity (PDF opens, Office files are valid ZIP, etc.)
+- **Semantic content check** — required keywords are searched in the
+  file text (for text formats) or extracted text (for PDF/DOCX/XLSX)
 
 ## Configuration
 
@@ -156,7 +163,7 @@ Google-sponsored model by updating `model_api` in `submission.yaml`.
 | `taskbridge.py` | Serve protocol implementation |
 | `requirements.txt` | Pinned dependencies (openai, websockets) |
 | `submission.yaml` | Model declaration and build configuration |
-| `tests/` | Unit test suite (53 tests) |
+| `tests/` | Unit test suite (71 tests) + integration tests (3 tests) |
 | `experiments/` | Experiment tracking |
 
 ## Testing
