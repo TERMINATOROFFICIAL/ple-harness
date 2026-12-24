@@ -1,0 +1,406 @@
+"""Unit tests for the PLE harness.
+
+Run with: python -m pytest tests/ -v
+Or: python tests/test_harness.py
+"""
+
+import asyncio
+import base64
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+os.environ.setdefault("MODEL_NAME", "test-model")
+os.environ.setdefault("OPENAI_API_KEY", "test-key")
+
+import serve
+
+
+class MockSession:
+  """Mock taskbridge.Session for testing without a real task container."""
+
+  def __init__(self, workdir="/app"):
+    self.workdir = workdir
+    self.instruction = "Test task instruction"
+    self.limits = {"exec_timeout_sec": 600, "agent_timeout_sec": 21600}
+    self.mcp_servers = []
+    self.final_message = ""
+    self._files = {}  # path -> bytes
+    self._logs = []
+    self._usage = []
+    self._time_left = 21600
+
+  def time_left(self):
+    return self._time_left
+
+  async def exec(self, command, timeout_sec=120):
+    # Simulate command execution
+    if command.startswith("test -f"):
+      path = command.split("'")[1]
+      norm = path.replace(self.workdir + "/", "").lstrip("/")
+      exists = norm in self._files
+      return {"exit_code": 0, "output": "EXISTS\n" if exists else "MISSING\n", "timed_out": False}
+    if command.startswith("stat -c"):
+      path = command.split("'")[1]
+      norm = path.replace(self.workdir + "/", "").lstrip("/")
+      data = self._files.get(norm)
+      size = len(data) if data else 0
+      return {"exit_code": 0, "output": f"{size}\n", "timed_out": False}
+    if command.startswith("file ") or command.startswith("ls -la"):
+      return {"exit_code": 0, "output": "test file: ASCII text\n", "timed_out": False}
+    if "python3" in command:
+      return {"exit_code": 0, "output": "42\n", "timed_out": False}
+    return {"exit_code": 0, "output": f"Simulated output for: {command[:50]}", "timed_out": False}
+
+  def _normalize(self, path):
+    """Normalize a path to the storage key format."""
+    if path.startswith(self.workdir + "/"):
+      return path[len(self.workdir) + 1:]
+    return path.lstrip("/")
+
+  async def read_file(self, path):
+    norm = self._normalize(path)
+    if norm in self._files:
+      return self._files[norm]
+    raise serve.taskbridge.TaskError(f"File not found: {path}")
+
+  async def write_file(self, path, data, append=False):
+    if isinstance(data, str):
+      data = data.encode("utf-8")
+    norm = self._normalize(path)
+    if append and norm in self._files:
+      self._files[norm] += data
+    else:
+      self._files[norm] = data
+    return len(self._files[norm])
+
+  async def log(self, text):
+    self._logs.append(text)
+
+  async def usage(self, model, input_tokens, output_tokens, cache_read_tokens=0):
+    self._usage.append({
+        "model": model,
+        "input": input_tokens,
+        "output": output_tokens,
+        "cached": cache_read_tokens,
+    })
+
+  def set_file(self, path, content):
+    """Helper to set a file in the mock."""
+    if isinstance(content, str):
+      content = content.encode("utf-8")
+    self._files[self._normalize(path)] = content
+
+
+def run(coro):
+  """Run an async function in a new event loop."""
+  return asyncio.run(coro)
+
+
+# === Test Reply class ===
+
+def test_reply_accumulates_text():
+  reply = serve.Reply()
+  reply.text = "Hello"
+  assert reply.text == "Hello"
+  msg = reply.message()
+  assert msg["role"] == "assistant"
+  assert msg["content"] == "Hello"
+
+
+def test_reply_accumulates_tool_calls():
+  reply = serve.Reply()
+
+  class MockPart:
+    index = 0
+    id = "call_1"
+    function = MagicMock()
+    function.name = "bash"
+    function.arguments = '{"command": "ls"}'
+
+  reply.add_call(MockPart())
+  assert len(reply.calls) == 1
+  assert reply.calls[0]["name"] == "bash"
+  msg = reply.message()
+  assert "tool_calls" in msg
+  assert len(msg["tool_calls"]) == 1
+
+
+def test_reply_merges_streaming_deltas():
+  reply = serve.Reply()
+
+  class MockPart1:
+    index = 0
+    id = "call_1"
+    function = MagicMock()
+    function.name = "bash"
+    function.arguments = '{"comm'
+
+  class MockPart2:
+    index = 0
+    id = None
+    function = MagicMock()
+    function.name = None
+    function.arguments = 'and": "ls"}'
+
+  reply.add_call(MockPart1())
+  reply.add_call(MockPart2())
+  assert len(reply.calls) == 1
+  assert reply.calls[0]["arguments"] == '{"command": "ls"}'
+
+
+# === Test utility functions ===
+
+def test_clip_short_text():
+  text = "Hello world"
+  assert serve.clip(text) == text
+
+
+def test_clip_long_text():
+  text = "x" * 50000
+  clipped = serve.clip(text, limit=1000)
+  assert len(clipped) < 1100  # Some overhead for the message
+  assert "characters cut" in clipped
+
+
+def test_unique_name():
+  taken = {"tool"}
+  result = serve.unique_name("tool", taken)
+  assert result == "tool_2", f"Expected 'tool_2', got '{result}'"
+  taken2 = {"tool", "tool_2"}
+  result2 = serve.unique_name("tool", taken2)
+  assert result2 == "tool_3", f"Expected 'tool_3', got '{result2}'"
+
+
+def test_marked_non_claude():
+  with patch.object(serve, "CACHE_MARK", False):
+    msgs = [{"role": "user", "content": "test"}]
+    assert serve.marked(msgs) is msgs
+
+
+def test_marked_claude():
+  with patch.object(serve, "CACHE_MARK", True):
+    msgs = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": "user message"},
+    ]
+    marked = serve.marked(msgs)
+    # First and last should have cache_control
+    assert isinstance(marked[0]["content"], list)
+    assert marked[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+# === Test tool definitions ===
+
+def test_base_tools_defined():
+  names = [t["function"]["name"] for t in serve.BASE_TOOLS]
+  assert "bash" in names
+  assert "read_file" in names
+  assert "write_file" in names
+  assert "edit_file" in names
+
+
+def test_doc_tools_defined():
+  names = [t["function"]["name"] for t in serve.DOC_TOOLS]
+  assert "read_pdf" in names
+  assert "read_docx" in names
+  assert "read_xlsx" in names
+  assert "view_image" in names
+
+
+def test_mcp_tools_defined():
+  assert serve.MCP_FIND_TOOL["function"]["name"] == "mcp_find"
+  assert serve.MCP_CALL_TOOL["function"]["name"] == "mcp_call"
+
+
+# === Test SharedState tools ===
+
+def test_shared_state_path_resolution():
+  session = MockSession(workdir="/app")
+  shared = serve.SharedState(session)
+  assert shared.path("file.txt") == "/app/file.txt"
+  assert shared.path("/abs/file.txt") == "/abs/file.txt"
+
+
+def test_shared_state_read_file():
+  session = MockSession()
+  session.set_file("test.txt", "Hello world")
+  shared = serve.SharedState(session)
+  result = run(shared.read_file("test.txt"))
+  assert "Hello world" in result
+
+
+def test_shared_state_read_file_binary():
+  session = MockSession()
+  session.set_file("image.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+  shared = serve.SharedState(session)
+  result = run(shared.read_file("image.png"))
+  assert "binary file" in result
+
+
+def test_shared_state_write_file():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.write_file("out.txt", "Hello"))
+  assert "now holds 5 bytes" in result
+  assert session._files["out.txt"] == b"Hello"
+
+
+def test_shared_state_write_file_append():
+  session = MockSession()
+  session.set_file("out.txt", "Hello")
+  shared = serve.SharedState(session)
+  result = run(shared.write_file("out.txt", " World", append=True))
+  assert session._files["out.txt"] == b"Hello World"
+
+
+def test_shared_state_edit_file():
+  session = MockSession()
+  session.set_file("code.py", "x = 1\ny = 2\n")
+  shared = serve.SharedState(session)
+  result = run(shared.edit_file("code.py", "x = 1", "x = 42"))
+  assert "replaced 1 occurrence" in result
+  assert b"x = 42" in session._files["code.py"]
+
+
+def test_shared_state_edit_file_not_found():
+  session = MockSession()
+  session.set_file("code.py", "x = 1\n")
+  shared = serve.SharedState(session)
+  result = run(shared.edit_file("code.py", "nonexistent", "new"))
+  assert "not found" in result
+
+
+def test_shared_state_edit_file_ambiguous():
+  session = MockSession()
+  session.set_file("code.py", "x = 1\nx = 2\n")
+  shared = serve.SharedState(session)
+  result = run(shared.edit_file("code.py", "x =", "y ="))
+  assert "occurs 2 times" in result
+
+
+def test_shared_state_edit_file_replace_all():
+  session = MockSession()
+  session.set_file("code.py", "x = 1\nx = 2\n")
+  shared = serve.SharedState(session)
+  result = run(shared.edit_file("code.py", "x =", "y =", replace_all=True))
+  assert "replaced 2 occurrence" in result
+
+
+def test_verify_deliverables():
+  session = MockSession()
+  session.set_file("out/report.md", "# Report\nContent")
+  session.set_file("out/empty.txt", "")
+  shared = serve.SharedState(session)
+  result = run(shared.verify_deliverables(["out/report.md", "out/empty.txt", "out/missing.txt"]))
+  assert "OK: out/report.md" in result, f"Expected OK for report.md, got: {result}"
+  assert "EMPTY: out/empty.txt" in result, f"Expected EMPTY for empty.txt, got: {result}"
+  assert "MISSING: out/missing.txt" in result, f"Expected MISSING for missing.txt, got: {result}"
+  assert "SOME DELIVERABLES MISSING" in result
+
+
+def test_verify_calc():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.verify_calc("2 + 2"))
+  assert "Result:" in result
+
+
+# === Test document tools ===
+
+def test_read_pdf_no_libs():
+  with patch.object(serve, "DOC_LIBS_AVAILABLE", False):
+    session = MockSession()
+    shared = serve.SharedState(session)
+    result = run(shared.read_pdf("doc.pdf"))
+    assert "not installed" in result
+
+
+def test_read_docx_no_libs():
+  with patch.object(serve, "DOC_LIBS_AVAILABLE", False):
+    session = MockSession()
+    shared = serve.SharedState(session)
+    result = run(shared.read_docx("doc.docx"))
+    assert "not installed" in result
+
+
+def test_read_xlsx_no_libs():
+  with patch.object(serve, "DOC_LIBS_AVAILABLE", False):
+    session = MockSession()
+    shared = serve.SharedState(session)
+    result = run(shared.read_xlsx("data.xlsx"))
+    assert "not installed" in result
+
+
+# === Test RoleAgent ===
+
+def test_role_agent_read_only_enforcement():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  result = run(agent.run_tool("write_file", {"path": "x", "content": "y"}))
+  assert "not allowed" in result
+
+
+def test_role_agent_allows_read_in_read_only():
+  session = MockSession()
+  session.set_file("test.txt", "content")
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  result = run(agent.run_tool("read_file", {"path": "test.txt"}))
+  assert "content" in result
+
+
+# === Test context management ===
+
+def test_estimate_prompt_tokens():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "test")
+  agent.messages = [
+      {"role": "system", "content": "x" * 400},
+      {"role": "user", "content": "y" * 400},
+  ]
+  # 800 chars / 4 = 200 tokens (rough estimate)
+  assert agent.estimate_prompt_tokens() >= 150
+
+
+def test_learn_context():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "test")
+  error = "maximum context length is 128000, prompt is too long: 130000 input tokens"
+  result = agent.shared.learn_context(error) if hasattr(agent.shared, "learn_context") else None
+  # learn_context is on the old Agent class, not SharedState
+  # This test verifies the regex patterns work
+  window = serve.WINDOW_RE.search(error)
+  prompt = serve.PROMPT_RE.search(error)
+  assert window is not None
+  assert prompt is not None
+
+
+# === Run all tests ===
+
+if __name__ == "__main__":
+  tests = [
+      (name, func)
+      for name, func in sorted(globals().items())
+      if name.startswith("test_") and callable(func)
+  ]
+  passed, failed = 0, 0
+  for name, func in tests:
+    try:
+      func()
+      print(f"  PASS {name}")
+      passed += 1
+    except Exception as e:
+      print(f"  FAIL {name}: {e}")
+      failed += 1
+  print(f"\n{passed} passed, {failed} failed")
+  sys.exit(1 if failed else 0)
