@@ -702,6 +702,76 @@ def test_read_only_blocks_command_chaining():
     assert "not allowed" in result, f"Command '{cmd}' should be blocked, got: {result}"
 
 
+def test_calculator_input_validation():
+  """Tests that engineering calculators validate inputs."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Negative length should be rejected
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bending_moment", "w": 10, "L": -5
+  }))
+  assert "error" in result.lower()
+  assert "positive" in result.lower()
+  # Zero length should be rejected
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bending_moment", "w": 10, "L": 0
+  }))
+  assert "error" in result.lower()
+  # Negative phi should be rejected
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bearing_capacity", "B": 2, "phi": -10
+  }))
+  assert "error" in result.lower()
+  # phi > 90 should be rejected
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bearing_capacity", "B": 2, "phi": 100
+  }))
+  assert "error" in result.lower()
+  # Invalid pump efficiency
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "pump_power", "Q": 0.01, "H": 50, "eta": 1.5
+  }))
+  assert "error" in result.lower()
+  assert "efficiency" in result.lower()
+
+
+def test_image_compaction():
+  """Tests that large images are truncated during compaction."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "test")
+  # Create messages with large image content
+  large_b64 = "x" * 100000  # 100K chars ≈ 25K tokens
+  agent.messages = [
+      {"role": "system", "content": "test"},
+      {"role": "user", "content": "task"},
+      {"role": "user", "content": [
+          {"type": "text", "text": "Image 1"},
+          {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{large_b64}"}},
+      ]},
+      {"role": "user", "content": [
+          {"type": "text", "text": "Image 2"},
+          {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{large_b64}"}},
+      ]},
+      {"role": "user", "content": [
+          {"type": "text", "text": "Image 3"},
+          {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{large_b64}"}},
+      ]},
+  ]
+  # Run compaction (force=True to trigger image truncation)
+  result = run(agent.compact(force=True))
+  # The first image (oldest) should be truncated, keeping 2 most recent
+  # Count remaining image_url parts
+  remaining_images = 0
+  for m in agent.messages:
+    if isinstance(m.get("content"), list):
+      for p in m["content"]:
+        if isinstance(p, dict) and p.get("type") == "image_url":
+          remaining_images += 1
+  # Should have at most 2 images remaining (the 2 most recent)
+  assert remaining_images <= 2, f"Expected <= 2 images, got {remaining_images}"
+
+
 def test_deadline_annotation_handles_list_content():
   """Test that deadline annotation doesn't corrupt list-based content."""
   session = MockSession()

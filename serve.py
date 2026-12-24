@@ -613,8 +613,31 @@ class RoleAgent:
       if size > 600 and can_truncate:
         m["content"] = self._truncate_content(content)
         cuts.append(n)
+    # Also handle large image content in user messages
+    # Keep the 2 most recent images, truncate older ones
+    image_messages = [
+        (n, m) for n, m in enumerate(self.messages)
+        if m["role"] == "user" and isinstance(m.get("content"), list)
+        and any(p.get("type") == "image_url" for p in m["content"] if isinstance(p, dict))
+    ]
+    # Keep 2 most recent images, truncate older ones
+    for n, m in image_messages[:-2]:
+        content = m.get("content")
+        size = self._content_size(content)
+        if size > 50000:  # Only truncate large images (>50K chars ≈ 37K tokens)
+            new_content = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    new_content.append({
+                        "type": "text",
+                        "text": "[Previous image removed to save context. Re-run view_image if needed.]",
+                    })
+                else:
+                    new_content.append(part)
+            m["content"] = new_content
+            cuts.append(n)
     if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results" + (" (emergency)" if emergency else ""))
+      await self.session.log(f"context: cut {len(cuts)} old results/images" + (" (emergency)" if emergency else ""))
       self.prompt_tokens = self.estimate_prompt_tokens()
       if not force:
         return True
@@ -1498,6 +1521,92 @@ class SharedState:
         # Comprehensive engineering calculations across all disciplines
         calc_type = values.get("calc", "")
         discipline = values.get("discipline", "")
+
+        # Input validation helper
+        def validate_positive(name, value, allow_zero=False):
+          """Validates that a value is positive (or non-negative)."""
+          if value is None:
+            return None  # Let the specific check handle missing values
+          try:
+            v = float(value)
+            if allow_zero:
+              if v < 0:
+                return f"error: {name} must be non-negative, got {v}"
+            else:
+              if v <= 0:
+                return f"error: {name} must be positive, got {v}"
+            return None
+          except (TypeError, ValueError):
+            return f"error: {name} must be a number, got {value!r}"
+
+        # Validate common inputs based on calc_type
+        if calc_type in ("bending_moment", "shear_force", "deflection"):
+          for field in ("w", "L", "P", "E", "I"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+        elif calc_type == "stress":
+          for field in ("P", "A", "M", "y", "I"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+        elif calc_type == "section_modulus":
+          for field in ("b", "h", "d"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+        elif calc_type == "settlement":
+          for field in ("q", "B", "E"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+        elif calc_type == "bearing_capacity":
+          err = validate_positive("B", values.get("B"))
+          if err:
+            return err
+          phi = values.get("phi", 30)
+          if phi is not None and (float(phi) < 0 or float(phi) > 90):
+            return f"error: phi must be between 0 and 90 degrees, got {phi}"
+        elif calc_type == "earthwork":
+          for field in ("L", "W", "D"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+        elif calc_type == "pipe_flow":
+          for field in ("A", "R"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+          S = values.get("S")
+          if S is not None and float(S) < 0:
+            return f"error: slope S must be non-negative, got {S}"
+        elif calc_type == "voltage_drop":
+          for field in ("I", "R", "L"):
+            err = validate_positive(field, values.get(field), allow_zero=(field == "R"))
+            if err:
+              return err
+        elif calc_type == "pressure_drop":
+          for field in ("L", "D", "v"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+        elif calc_type == "flow_rate":
+          for field in ("A", "v"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+        elif calc_type == "pump_power":
+          for field in ("Q", "H"):
+            err = validate_positive(field, values.get(field))
+            if err:
+              return err
+          eta = values.get("eta", 0.75)
+          if eta is not None and not (0 < float(eta) <= 1):
+            return f"error: pump efficiency eta must be in (0, 1], got {eta}"
+        elif calc_type == "heat_transfer":
+          err = validate_positive("m", values.get("m"))
+          if err:
+            return err
 
         # ===== STRUCTURAL ENGINEERING =====
         if calc_type == "bending_moment":
