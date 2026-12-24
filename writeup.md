@@ -1,6 +1,6 @@
 # PLE Harness: Plan-Verify Architecture with Protected Engineering Facts
 
-**Commit:** `[FILL IN 40-char SHA]`
+**Commit:** `f7fe74b24aeeb19688823e2ec04fee9e71dcf251`
 **Repository:** https://github.com/TERMINATOROFFICIAL/ple-harness
 **Model:** `google-cloud/gemini-3.8-flash`
 
