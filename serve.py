@@ -1364,6 +1364,7 @@ except Exception as e:
     """Extracts text from a PDF using python3 in the task container.
 
     Uses sys.argv to pass the path safely, avoiding Python source injection.
+    Falls back to pdftotext (poppler-utils) if pypdf is not installed.
     """
     full_path = self.path(path)
     pages_json = json.dumps(pages) if pages else "null"
@@ -1383,13 +1384,24 @@ except Exception as e:
       return result.get("output", "(no output)")
     output = result.get("output", "")
     if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
-      return "error: pypdf is not installed in the task container. Use bash with pdftotext or install pypdf."
+      # Fallback: try pdftotext (poppler-utils)
+      quoted = shlex.quote(full_path)
+      if pages:
+        page_args = " ".join(f"-f {p} -l {p}" for p in pages)
+        fallback_cmd = f"for p in {' '.join(str(x) for x in pages)}; do echo \"--- Page $p ---\"; pdftotext -f $p -l $p -layout {quoted} - 2>/dev/null; done"
+      else:
+        fallback_cmd = f"pdftotext -layout {quoted} - 2>/dev/null"
+      fb = await self.session.exec(fallback_cmd, timeout_sec=60)
+      if fb.get("exit_code") == 0 and fb.get("output", "").strip():
+        return fb["output"] + "\n\n(note: extracted via pdftotext fallback; pypdf not available)"
+      return "error: neither pypdf nor pdftotext is available in the task container. Cannot extract PDF text."
     return f"error: {output or 'PDF parsing failed'}"
 
   async def read_docx(self, path: str) -> str:
     """Extracts text from a Word document using python3 in the task container.
 
     Uses sys.argv to pass the path safely.
+    Falls back to stdlib zipfile + regex if python-docx is not installed.
     """
     full_path = self.path(path)
     script = (
@@ -1405,13 +1417,33 @@ except Exception as e:
       return result.get("output", "(empty document)") or "(empty document)"
     output = result.get("output", "")
     if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
-      return "error: python-docx is not installed in the task container. Use bash with unzip or install python-docx."
+      # Fallback: stdlib-only DOCX text extraction (zipfile + regex on document.xml)
+      fallback_script = (
+          "import sys, zipfile, re; "
+          "z = zipfile.ZipFile(sys.argv[1]); "
+          "xml = z.read('word/document.xml').decode('utf-8', errors='replace'); "
+          "xml = re.sub(r'<w:tab[^>]*/>', '\\t', xml); "
+          "xml = re.sub(r'</w:p>', '\\n', xml); "
+          "xml = re.sub(r'</w:tr>', '\\n', xml); "
+          "xml = re.sub(r'</w:tc>', ' | ', xml); "
+          "text = re.sub(r'<[^>]+>', '', xml); "
+          "import html; "
+          "print(html.unescape(text))"
+      )
+      fb = await self.session.exec(
+          f"python3 -c {shlex.quote(fallback_script)} {shlex.quote(full_path)}",
+          timeout_sec=30,
+      )
+      if fb.get("exit_code") == 0 and fb.get("output", "").strip():
+        return fb["output"] + "\n\n(note: extracted via stdlib fallback; python-docx not available)"
+      return "error: neither python-docx nor stdlib extraction worked. Cannot read DOCX."
     return f"error: {output or 'docx parsing failed'}"
 
   async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
     """Extracts data from an Excel spreadsheet using python3 in the task container.
 
     Shows both formulas and computed values. Uses sys.argv for safe path passing.
+    Falls back to stdlib zipfile + XML parsing if openpyxl is not installed.
     """
     full_path = self.path(path)
     sheet_json = json.dumps(sheet) if sheet else "null"
@@ -1447,7 +1479,54 @@ except Exception as e:
       return result.get("output", "(empty spreadsheet)")
     output = result.get("output", "")
     if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
-      return "error: openpyxl is not installed in the task container. Use bash with unzip or install openpyxl."
+      # Fallback: stdlib-only XLSX extraction (zipfile + xml.etree)
+      fallback_script = (
+          "import sys, zipfile, re, json; "
+          "import xml.etree.ElementTree as ET; "
+          "NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'; "
+          "z = zipfile.ZipFile(sys.argv[1]); "
+          "# Shared strings\n"
+          "shared = [];\n"
+          "if 'xl/sharedStrings.xml' in z.namelist():\n"
+          "    root = ET.fromstring(z.read('xl/sharedStrings.xml'));\n"
+          "    for si in root.findall(NS+'si'):\n"
+          "        shared.append(''.join(t.text or '' for t in si.iter(NS+'t')));\n"
+          "# Workbook sheets\n"
+          "wb = ET.fromstring(z.read('xl/workbook.xml'));\n"
+          "sheets = [(s.get('name'), s.get('sheetId')) for s in wb.iter(NS+'sheet')];\n"
+          "requested = json.loads(sys.argv[2]);\n"
+          "for idx, (name, sid) in enumerate(sheets, 1):\n"
+          "    if requested and name != requested: continue\n"
+          "    print(f'=== Sheet: {name} ===');\n"
+          "    sheet_file = f'xl/worksheets/sheet{idx}.xml';\n"
+          "    if sheet_file not in z.namelist(): continue\n"
+          "    sroot = ET.fromstring(z.read(sheet_file));\n"
+          "    for row in sroot.iter(NS+'row'):\n"
+          "        vals = [];\n"
+          "        for c in row.findall(NS+'c'):\n"
+          "            ref = c.get('r'); t = c.get('t');\n"
+          "            v = c.find(NS+'v'); f = c.find(NS+'f');\n"
+          "            is_el = c.find(NS+'is');\n"
+          "            val = None;\n"
+          "            if t == 's' and v is not None:\n"
+          "                val = shared[int(v.text)];\n"
+          "            elif t == 'inlineStr' and is_el is not None:\n"
+          "                val = ''.join(x.text or '' for x in is_el.iter(NS+'t'));\n"
+          "            elif v is not None:\n"
+          "                val = v.text;\n"
+          "            if f is not None:\n"
+          "                vals.append(f'{ref}={f.text} -> {val}');\n"
+          "            elif val is not None:\n"
+          "                vals.append(f'{ref}={val}');\n"
+          "        if vals: print(' | '.join(vals));"
+      )
+      fb = await self.session.exec(
+          f"python3 -c {shlex.quote(fallback_script)} {shlex.quote(full_path)} {shlex.quote(sheet_json)}",
+          timeout_sec=30,
+      )
+      if fb.get("exit_code") == 0 and fb.get("output", "").strip():
+        return fb["output"] + "\n\n(note: extracted via stdlib fallback; openpyxl not available)"
+      return "error: neither openpyxl nor stdlib extraction worked. Cannot read XLSX."
     return f"error: {output or 'xlsx parsing failed'}"
 
   async def view_image(self, path: str, page: int = 1) -> dict | str:
@@ -1487,7 +1566,20 @@ except Exception as e:
           }
         output = result.get("output", "")
         if "ModuleNotFoundError" in output or "No module named" in output or "ImportError" in output:
-          return "error: PyMuPDF (fitz) is not installed in the task container. Cannot render PDF pages."
+          # Fallback: pdftoppm (poppler-utils) renders PDF pages to PNG
+          quoted = shlex.quote(full_path)
+          tmp_out = f"/tmp/pdf_render_{page}_{os.urandom(4).hex()}"
+          fb = await self.session.exec(
+              f"pdftoppm -f {page} -l {page} -r 150 -png -singlefile {quoted} {shlex.quote(tmp_out)} 2>/dev/null && base64 -w0 {shlex.quote(tmp_out + '.png')} && rm -f {shlex.quote(tmp_out + '.png')}",
+              timeout_sec=60,
+          )
+          if fb.get("exit_code") == 0 and fb.get("output", "").strip():
+            return {
+                "_image_b64": fb["output"].strip(),
+                "mime": "image/png",
+                "text": f"Rendered PDF page {page} of {path} (150 DPI, via pdftoppm). Image follows.",
+            }
+          return "error: neither PyMuPDF nor pdftoppm is available in the task container. Cannot render PDF pages."
         return f"Could not render PDF page {page}. Error: {output or 'Unknown'}"
 
       # For image files, read directly

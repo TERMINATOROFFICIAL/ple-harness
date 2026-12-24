@@ -1103,6 +1103,72 @@ def test_estimate_complexity_generic_words_low_weight():
       f"Specific terms should score higher: specific={with_specific}, generic={with_generic}"
 
 
+class FallbackMockSession(MockSession):
+  """MockSession that simulates missing document libraries (ImportError)."""
+
+  async def exec(self, command, timeout_sec=120):
+    # Simulate ImportError for the primary library
+    if "pypdf" in command and "PdfReader" in command:
+      return {"exit_code": 1, "output": "ModuleNotFoundError: No module named 'pypdf'", "timed_out": False}
+    if "from docx import" in command:
+      return {"exit_code": 1, "output": "ModuleNotFoundError: No module named 'docx'", "timed_out": False}
+    if "from openpyxl import" in command:
+      return {"exit_code": 1, "output": "ModuleNotFoundError: No module named 'openpyxl'", "timed_out": False}
+    if "import fitz" in command:
+      return {"exit_code": 1, "output": "ModuleNotFoundError: No module named 'fitz'", "timed_out": False}
+    # Simulate successful fallback commands
+    if "pdftotext" in command:
+      return {"exit_code": 0, "output": "Fallback PDF text content", "timed_out": False}
+    if "zipfile" in command and "document.xml" in command:
+      return {"exit_code": 0, "output": "Fallback DOCX text content", "timed_out": False}
+    if "zipfile" in command and "sharedStrings" in command:
+      return {"exit_code": 0, "output": "Fallback XLSX content", "timed_out": False}
+    if "pdftoppm" in command:
+      return {"exit_code": 0, "output": base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20).decode(), "timed_out": False}
+    return await super().exec(command, timeout_sec)
+
+
+def test_read_pdf_fallback_to_pdftotext():
+  """read_pdf should fall back to pdftotext when pypdf is not installed."""
+  session = FallbackMockSession()
+  session.set_file("doc.pdf", b"%PDF-1.4 fake")
+  shared = serve.SharedState(session)
+  result = run(shared.read_pdf("doc.pdf"))
+  assert "Fallback PDF text content" in result, f"Expected pdftotext fallback, got: {result}"
+  assert "pdftotext fallback" in result
+
+
+def test_read_docx_fallback_to_stdlib():
+  """read_docx should fall back to stdlib zipfile extraction when python-docx is missing."""
+  session = FallbackMockSession()
+  session.set_file("doc.docx", b"PK\x03\x04 fake zip")
+  shared = serve.SharedState(session)
+  result = run(shared.read_docx("doc.docx"))
+  assert "Fallback DOCX text content" in result, f"Expected stdlib fallback, got: {result}"
+  assert "stdlib fallback" in result
+
+
+def test_read_xlsx_fallback_to_stdlib():
+  """read_xlsx should fall back to stdlib extraction when openpyxl is missing."""
+  session = FallbackMockSession()
+  session.set_file("calc.xlsx", b"PK\x03\x04 fake zip")
+  shared = serve.SharedState(session)
+  result = run(shared.read_xlsx("calc.xlsx"))
+  assert "Fallback XLSX content" in result, f"Expected stdlib fallback, got: {result}"
+  assert "stdlib fallback" in result
+
+
+def test_view_image_pdf_fallback_to_pdftoppm():
+  """view_image should fall back to pdftoppm when PyMuPDF is not installed."""
+  session = FallbackMockSession()
+  session.set_file("drawing.pdf", b"%PDF-1.4 fake")
+  shared = serve.SharedState(session)
+  result = run(shared.view_image("drawing.pdf", page=1))
+  assert isinstance(result, dict), f"Expected image dict, got: {result}"
+  assert "_image_b64" in result
+  assert "pdftoppm" in result.get("text", "")
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":
