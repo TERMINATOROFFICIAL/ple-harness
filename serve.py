@@ -22,24 +22,14 @@ Features:
 from __future__ import annotations
 
 import asyncio
-import base64
-import io
 import json
 import os
 import posixpath
 import re
+import shlex
 
 import openai
 import taskbridge
-
-try:
-    from pypdf import PdfReader
-    from docx import Document
-    from openpyxl import load_workbook
-    from PIL import Image
-    DOC_LIBS_AVAILABLE = True
-except ImportError:
-    DOC_LIBS_AVAILABLE = False
 
 MODEL = os.environ["MODEL_NAME"]
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
@@ -209,30 +199,23 @@ MCP_CALL_TOOL = tool(
 DOC_TOOLS = [
     tool(
         "read_pdf",
-        "Extract text from a PDF file. Optionally specify page numbers (1-indexed). Returns text content.",
+        "Extract text from a PDF file using python3 in the task container. Optionally specify page numbers (1-indexed).",
         ["path"],
         path={"type": "string", "description": "Path to the PDF file"},
         pages={"type": "array", "items": {"type": "integer"}, "description": "Optional: specific page numbers to extract (1-indexed)"},
     ),
     tool(
         "read_docx",
-        "Extract text from a Word document (.docx). Returns paragraphs and tables.",
+        "Extract text from a Word document (.docx) using python3 in the task container. Returns paragraphs and tables.",
         ["path"],
         path={"type": "string", "description": "Path to the .docx file"},
     ),
     tool(
         "read_xlsx",
-        "Extract data from an Excel spreadsheet (.xlsx). Returns all sheets with cell values and formulas.",
+        "Extract data from an Excel spreadsheet (.xlsx) using python3 in the task container. Returns cell values and formulas.",
         ["path"],
         path={"type": "string", "description": "Path to the .xlsx file"},
         sheet={"type": "string", "description": "Optional: specific sheet name to read"},
-    ),
-    tool(
-        "view_image",
-        "View an image file (PNG, JPEG, etc.) or render a PDF page as an image. Returns the image for visual inspection. Useful for drawings and diagrams.",
-        ["path"],
-        path={"type": "string", "description": "Path to the image file or PDF"},
-        page={"type": "integer", "description": "For PDFs: page number to render (1-indexed, default 1)"},
     ),
 ]
 
@@ -298,9 +281,10 @@ class Reply:
   def add_call(self, part):
     """Adds one streamed tool-call delta to the accumulated calls.
 
-    Groups deltas by index, or by id when index is omitted. Deltas with
-    neither continue the most recent call only if they don't start a new
-    function (i.e., no new name provided).
+    Groups deltas by index, or by id when index is omitted. A delta with
+    an unseen index or call_id always starts a new call entry. Only a
+    delta with neither index nor id nor a new function name continues
+    the most recent call.
     """
     index = getattr(part, "index", None)
     call_id = getattr(part, "id", None) or ""
@@ -308,21 +292,18 @@ class Reply:
     name = (getattr(function, "name", None) or "") if function else ""
     args = (getattr(function, "arguments", None) or "") if function else ""
 
+    # Look up by index first, then by id
     key = self._by_index.get(index) if index is not None else None
     if key is None and call_id:
       key = self._by_id.get(call_id)
-    # Only fall back to _last if this delta doesn't start a new function.
-    # A delta with a new name but no id/index is a new call, not a continuation.
+
     if key is None:
-      if name and self._last is not None:
-        last_call = self.calls.get(self._last)
-        if last_call and last_call["name"] != name:
-          # New function name = new call, don't merge with last
-          key = len(self.calls)
-        else:
-          key = self._last
-      elif self._last is not None and not name and not call_id and index is None:
-        # Pure argument continuation for the last call
+      # No matching entry found. Decide: new call or continuation?
+      if index is not None or call_id or name:
+        # Has an unseen index, unseen id, or a function name = new call
+        key = len(self.calls)
+      elif self._last is not None:
+        # Pure argument fragment with no identifiers = continue last call
         key = self._last
       else:
         key = len(self.calls)
@@ -527,7 +508,6 @@ class RoleAgent:
           "read_pdf": self.shared.read_pdf,
           "read_docx": self.shared.read_docx,
           "read_xlsx": self.shared.read_xlsx,
-          "view_image": self.shared.view_image,
       }.get(name)
       if handler:
         if self.read_only:
@@ -648,8 +628,8 @@ class RoleAgent:
         })
         continue
       nudges, head = 0, ""
-      # Execute independent tool calls in parallel (max 4 concurrent)
-      semaphore = asyncio.Semaphore(4)
+      # Execute independent tool calls in parallel (max 8 concurrent, matching evaluator cap)
+      semaphore = asyncio.Semaphore(8)
 
       async def execute_call(call, args, idx):
         async with semaphore:
@@ -795,85 +775,61 @@ class SharedState:
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
   async def read_pdf(self, path: str, pages: list[int] | None = None) -> str:
-    """Extracts text from a PDF file."""
-    if not DOC_LIBS_AVAILABLE:
-      return "error: PDF libraries not installed. Use bash with pdftotext or python3."
-    try:
-      data = await self.session.read_file(self.path(path))
-      reader = PdfReader(io.BytesIO(data))
-      total = len(reader.pages)
-      if pages:
-        selected = [p - 1 for p in pages if 1 <= p <= total]
-      else:
-        selected = list(range(total))
-      parts = []
-      for i in selected:
-        text = reader.pages[i].extract_text() or "(no text on this page - may be a scanned image)"
-        parts.append(f"--- Page {i + 1} ---\n{text}")
-      return "\n\n".join(parts)
-    except Exception as exc:
-      return f"error reading PDF: {type(exc).__name__}: {exc}"
+    """Extracts text from a PDF using python3 in the task container."""
+    full_path = self.path(path)
+    page_arg = ""
+    if pages:
+      page_arg = f", pages={pages}"
+    script = (
+        "import sys; "
+        "from pypdf import PdfReader; "
+        f"r = PdfReader('{full_path}'); "
+        f"pages = {pages if pages else 'None'}; "
+        "total = len(r.pages); "
+        "selected = [p-1 for p in pages if 1 <= p <= total] if pages else list(range(total)); "
+        "[print(f'--- Page {i+1} ---\\n' + (r.pages[i].extract_text() or '(no text - scanned image)')) for i in selected]"
+    )
+    import shlex
+    cmd = f"python3 -c {shlex.quote(script)}"
+    result = await self.session.exec(cmd, timeout_sec=60)
+    if result.get("exit_code") == 0:
+      return result.get("output", "(no output)")
+    return f"error: {result.get('output', 'PDF parsing failed')}"
 
   async def read_docx(self, path: str) -> str:
-    """Extracts text from a Word document."""
-    if not DOC_LIBS_AVAILABLE:
-      return "error: docx library not installed. Use bash with python3-docx."
-    try:
-      data = await self.session.read_file(self.path(path))
-      doc = Document(io.BytesIO(data))
-      parts = []
-      for para in doc.paragraphs:
-        if para.text.strip():
-          parts.append(para.text)
-      for i, table in enumerate(doc.tables):
-        parts.append(f"--- Table {i + 1} ---")
-        for row in table.rows:
-          cells = [c.text.strip() for c in row.cells]
-          parts.append(" | ".join(cells))
-      return "\n".join(parts) or "(empty document)"
-    except Exception as exc:
-      return f"error reading docx: {type(exc).__name__}: {exc}"
+    """Extracts text from a Word document using python3 in the task container."""
+    full_path = self.path(path)
+    script = (
+        "import sys; "
+        "from docx import Document; "
+        f"doc = Document('{full_path}'); "
+        "[print(p.text) for p in doc.paragraphs if p.text.strip()]; "
+        "[print(f'--- Table {i+1} ---') or [print(' | '.join(c.text.strip() for c in row.cells)) for row in t.rows] for i, t in enumerate(doc.tables)]"
+    )
+    import shlex
+    cmd = f"python3 -c {shlex.quote(script)}"
+    result = await self.session.exec(cmd, timeout_sec=60)
+    if result.get("exit_code") == 0:
+      return result.get("output", "(empty document)") or "(empty document)"
+    return f"error: {result.get('output', 'docx parsing failed')}"
 
   async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
-    """Extracts data from an Excel spreadsheet."""
-    if not DOC_LIBS_AVAILABLE:
-      return "error: openpyxl not installed. Use bash with python3-openpyxl."
-    try:
-      data = await self.session.read_file(self.path(path))
-      wb = load_workbook(io.BytesIO(data), data_only=False)
-      parts = []
-      sheets = [sheet] if sheet else wb.sheetnames
-      for sn in sheets:
-        if sn not in wb.sheetnames:
-          return f"error: sheet '{sn}' not found. Available: {wb.sheetnames}"
-        ws = wb[sn]
-        parts.append(f"=== Sheet: {sn} ({ws.max_row} rows x {ws.max_column} cols) ===")
-        for row in ws.iter_rows(values_only=False):
-          vals = []
-          for cell in row:
-            if cell.value is not None:
-              vals.append(f"{cell.coordinate}={cell.value}")
-          if vals:
-            parts.append(" | ".join(vals))
-      return "\n".join(parts)
-    except Exception as exc:
-      return f"error reading xlsx: {type(exc).__name__}: {exc}"
-
-  async def view_image(self, path: str, page: int = 1) -> str:
-    """Returns image content info. For PDF pages, notes that rendering requires tools.
-
-    Note: The model receives this as text. For actual image viewing, the model
-    should use bash with Python PIL to convert and the read_file tool.
-    """
+    """Extracts data from an Excel spreadsheet using python3 in the task container."""
     full_path = self.path(path)
-    if not DOC_LIBS_AVAILABLE:
-      return f"Image at {path}. Use bash with Python PIL to process images."
-    try:
-      # Check file exists and get info
-      result = await self.session.exec(f"file '{full_path}' && ls -la '{full_path}'")
-      return f"Image file info:\n{result.get('output', '')}"
-    except Exception as exc:
-      return f"error: {exc}"
+    sheet_arg = f"'{sheet}'" if sheet else "None"
+    script = (
+        "import sys; "
+        "from openpyxl import load_workbook; "
+        f"wb = load_workbook('{full_path}', data_only=False); "
+        f"sheets = [{sheet_arg}] if {sheet_arg} else wb.sheetnames; "
+        "[print(f'=== Sheet: {sn} ===') or [[print(' | '.join(f'{c.coordinate}={c.value}' for c in row if c.value is not None)) for row in wb[sn].iter_rows() if any(c.value is not None for c in row)] for sn in sheets]"
+    )
+    import shlex
+    cmd = f"python3 -c {shlex.quote(script)}"
+    result = await self.session.exec(cmd, timeout_sec=60)
+    if result.get("exit_code") == 0:
+      return result.get("output", "(empty spreadsheet)")
+    return f"error: {result.get('output', 'xlsx parsing failed')}"
 
   async def call_mcp(self, tool_name: str, arguments: dict) -> str:
     """Calls an MCP tool and formats the result as text."""
@@ -911,15 +867,16 @@ class SharedState:
     all_ok = True
     for path in paths:
       full_path = self.path(path)
+      quoted = shlex.quote(full_path)
       try:
-        result = await self.session.exec(f"test -f '{full_path}' && echo 'EXISTS' || echo 'MISSING'")
+        result = await self.session.exec(f"test -f {quoted} && echo 'EXISTS' || echo 'MISSING'")
         exists = "EXISTS" in result.get("output", "")
         if not exists:
           report.append(f"  MISSING: {path}")
           all_ok = False
           continue
         # Check file size
-        size_result = await self.session.exec(f"stat -c %s '{full_path}' 2>/dev/null || echo 0")
+        size_result = await self.session.exec(f"stat -c %s {quoted} 2>/dev/null || echo 0")
         size = int(size_result.get("output", "0").strip() or 0)
         if size == 0:
           report.append(f"  EMPTY: {path} (0 bytes)")
@@ -942,8 +899,8 @@ class SharedState:
       The result or an error message
     """
     try:
-      # Use python3 to evaluate the expression safely
-      cmd = f"python3 -c \"print({expression})\""
+      # Use python3 to evaluate the expression safely with shlex.quote
+      cmd = f"python3 -c {shlex.quote(f'print({expression})')}"
       result = await self.session.exec(cmd, timeout_sec=30)
       if result.get("exit_code") == 0:
         return f"Result: {result.get('output', '').strip()}"
@@ -975,9 +932,9 @@ async def solve(session: taskbridge.Session) -> str:
   mcp_section = await shared.connect_mcp()
 
   # Build tool lists for each role
-  planner_tools = list(READ_ONLY_TOOLS) + (DOC_TOOLS if DOC_LIBS_AVAILABLE else [])
-  worker_tools = list(BASE_TOOLS) + (DOC_TOOLS if DOC_LIBS_AVAILABLE else [])
-  verifier_tools = list(READ_ONLY_TOOLS) + (DOC_TOOLS if DOC_LIBS_AVAILABLE else [])
+  planner_tools = list(READ_ONLY_TOOLS) + DOC_TOOLS
+  worker_tools = list(BASE_TOOLS) + DOC_TOOLS
+  verifier_tools = list(READ_ONLY_TOOLS) + DOC_TOOLS
 
   # Add MCP tools: direct exposure for small catalogs, find/call for large
   if shared.mcp_tools:
