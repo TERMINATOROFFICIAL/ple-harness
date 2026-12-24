@@ -858,6 +858,26 @@ def test_read_only_blocks_python():
   assert "not allowed" in result
 
 
+def test_facts_ledger_typed_quantities():
+  """Tests that facts ledger supports typed quantities with units and revisions."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Add fact with typed quantity
+  result = run(shared.facts_ledger_tool(
+      "add", "measurement", "beam span",
+      value=6.2, unit="m", quantity="span",
+      source_file="S-204.dxf", page="4", revision="Rev C",
+      confidence="high", fact_type="input"
+  ))
+  assert "Recorded" in result
+  assert "6.2 m" in result
+  # Get facts
+  result = run(shared.facts_ledger_tool("get"))
+  assert "6.2 m" in result
+  assert "S-204.dxf" in result
+  assert "Rev C" in result
+
+
 def test_deadline_annotation_handles_list_content():
   """Test that deadline annotation doesn't corrupt list-based content."""
   session = MockSession()

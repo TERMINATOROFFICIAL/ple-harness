@@ -282,6 +282,22 @@ DOC_TOOLS = [
             "type": "string",
             "description": "The fact to record (required for 'add', e.g., 'beam depth = 450mm')",
         },
+        value={
+            "type": "number",
+            "description": "Numeric value if applicable (e.g., 450 for beam depth)",
+        },
+        unit={
+            "type": "string",
+            "description": "Unit of measurement (e.g., 'mm', 'm', 'kN', 'MPa')",
+        },
+        quantity={
+            "type": "string",
+            "description": "What is being measured (e.g., 'beam depth', 'span', 'load')",
+        },
+        revision={
+            "type": "string",
+            "description": "Drawing/document revision (e.g., 'Rev C', '2024-01')",
+        },
         source_file={
             "type": "string",
             "description": "Source file path (optional, for provenance)",
@@ -661,7 +677,11 @@ class RoleAgent:
             prov = ""
             if f.get("source_file"):
               prov = f" [src: {f['source_file']}" + (f", p.{f['page']}" if f.get("page") else "") + "]"
-            facts_text += f"  - {f['fact']}{prov}\n"
+            qty = ""
+            if f.get("value") is not None:
+              qty = f" = {f['value']} {f.get('unit', '')}"
+            rev = f" [rev: {f['revision']}]" if f.get("revision") else ""
+            facts_text += f"  - {f['fact']}{qty}{prov}{rev}\n"
       summary_input = self.messages[:cut] + [{
           "role": "user",
           "content": SUMMARY_PROMPT + facts_text,
@@ -1130,9 +1150,10 @@ except Exception as e:
   async def facts_ledger_tool(
       self, action: str, category: str = "", fact: str = "",
       source_file: str = "", page: str = "", confidence: str = "medium",
-      fact_type: str = "input",
+      fact_type: str = "input", value: float | None = None,
+      unit: str = "", quantity: str = "", revision: str = "",
   ) -> str:
-    """Records or retrieves engineering facts with provenance.
+    """Records or retrieves engineering facts with provenance and typed quantities.
 
     Args:
       action: 'add', 'get', or 'clear'
@@ -1142,6 +1163,10 @@ except Exception as e:
       page: Page/sheet number for provenance
       confidence: 'high', 'medium', 'low'
       fact_type: 'input', 'assumption', 'derived'
+      value: Numeric value (optional)
+      unit: Unit of measurement (optional)
+      quantity: What is being measured (optional)
+      revision: Drawing/document revision (optional)
 
     Returns:
       Confirmation or the facts list
@@ -1149,19 +1174,25 @@ except Exception as e:
     if action == "add":
       if not category or not fact:
         return "error: category and fact are required for 'add'"
+      import time
       entry = {
           "category": category,
           "fact": fact,
-          "timestamp": len(self.facts_ledger),
+          "timestamp": time.time(),
           "source_file": source_file or None,
           "page": page or None,
           "confidence": confidence,
           "fact_type": fact_type,
           "status": "unverified",
+          "value": value,
+          "unit": unit or None,
+          "quantity": quantity or None,
+          "revision": revision or None,
       }
       self.facts_ledger.append(entry)
       prov = f" (src: {source_file}" + (f", p.{page}" if page else "") + ")" if source_file else ""
-      return f"Recorded [{category}]: {fact}{prov} (total: {len(self.facts_ledger)} facts)"
+      qty_str = f" = {value} {unit}" if value is not None and unit else ""
+      return f"Recorded [{category}]: {fact}{qty_str}{prov} (total: {len(self.facts_ledger)} facts)"
     elif action == "get":
       if not self.facts_ledger:
         return "Facts ledger is empty."
@@ -1175,7 +1206,11 @@ except Exception as e:
           prov = ""
           if f.get("source_file"):
             prov = f" [src: {f['source_file']}" + (f", p.{f['page']}" if f.get("page") else "") + f", {f.get('confidence', 'medium')}, {f.get('fact_type', 'input')}]"
-          lines.append(f"  - {f['fact']}{prov}")
+          qty = ""
+          if f.get("value") is not None:
+            qty = f" = {f['value']} {f.get('unit', '')}"
+          rev = f" [rev: {f['revision']}]" if f.get("revision") else ""
+          lines.append(f"  - {f['fact']}{qty}{prov}{rev}")
       return "\n".join(lines)
     elif action == "clear":
       count = len(self.facts_ledger)
