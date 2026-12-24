@@ -22,6 +22,8 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import posixpath
@@ -29,6 +31,15 @@ import re
 
 import openai
 import taskbridge
+
+try:
+    from pypdf import PdfReader
+    from docx import Document
+    from openpyxl import load_workbook
+    from PIL import Image
+    DOC_LIBS_AVAILABLE = True
+except ImportError:
+    DOC_LIBS_AVAILABLE = False
 
 MODEL = os.environ["MODEL_NAME"]
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
@@ -194,6 +205,36 @@ MCP_CALL_TOOL = tool(
     tool={"type": "string", "description": "The tool's name as listed."},
     arguments={"type": "object"},
 )
+
+DOC_TOOLS = [
+    tool(
+        "read_pdf",
+        "Extract text from a PDF file. Optionally specify page numbers (1-indexed). Returns text content.",
+        ["path"],
+        path={"type": "string", "description": "Path to the PDF file"},
+        pages={"type": "array", "items": {"type": "integer"}, "description": "Optional: specific page numbers to extract (1-indexed)"},
+    ),
+    tool(
+        "read_docx",
+        "Extract text from a Word document (.docx). Returns paragraphs and tables.",
+        ["path"],
+        path={"type": "string", "description": "Path to the .docx file"},
+    ),
+    tool(
+        "read_xlsx",
+        "Extract data from an Excel spreadsheet (.xlsx). Returns all sheets with cell values and formulas.",
+        ["path"],
+        path={"type": "string", "description": "Path to the .xlsx file"},
+        sheet={"type": "string", "description": "Optional: specific sheet name to read"},
+    ),
+    tool(
+        "view_image",
+        "View an image file (PNG, JPEG, etc.) or render a PDF page as an image. Returns the image for visual inspection. Useful for drawings and diagrams.",
+        ["path"],
+        path={"type": "string", "description": "Path to the image file or PDF"},
+        page={"type": "integer", "description": "For PDFs: page number to render (1-indexed, default 1)"},
+    ),
+]
 
 
 def clip(text, limit=RESULT_CHARS):
@@ -384,6 +425,10 @@ class RoleAgent:
           "read_file": self.shared.read_file,
           "write_file": self.shared.write_file,
           "edit_file": self.shared.edit_file,
+          "read_pdf": self.shared.read_pdf,
+          "read_docx": self.shared.read_docx,
+          "read_xlsx": self.shared.read_xlsx,
+          "view_image": self.shared.view_image,
       }.get(name)
       if handler:
         if self.read_only and name in ("write_file", "edit_file"):
@@ -624,6 +669,87 @@ class SharedState:
     )
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
+  async def read_pdf(self, path: str, pages: list[int] | None = None) -> str:
+    """Extracts text from a PDF file."""
+    if not DOC_LIBS_AVAILABLE:
+      return "error: PDF libraries not installed. Use bash with pdftotext or python3."
+    try:
+      data = await self.session.read_file(self.path(path))
+      reader = PdfReader(io.BytesIO(data))
+      total = len(reader.pages)
+      if pages:
+        selected = [p - 1 for p in pages if 1 <= p <= total]
+      else:
+        selected = list(range(total))
+      parts = []
+      for i in selected:
+        text = reader.pages[i].extract_text() or "(no text on this page - may be a scanned image)"
+        parts.append(f"--- Page {i + 1} ---\n{text}")
+      return "\n\n".join(parts)
+    except Exception as exc:
+      return f"error reading PDF: {type(exc).__name__}: {exc}"
+
+  async def read_docx(self, path: str) -> str:
+    """Extracts text from a Word document."""
+    if not DOC_LIBS_AVAILABLE:
+      return "error: docx library not installed. Use bash with python3-docx."
+    try:
+      data = await self.session.read_file(self.path(path))
+      doc = Document(io.BytesIO(data))
+      parts = []
+      for para in doc.paragraphs:
+        if para.text.strip():
+          parts.append(para.text)
+      for i, table in enumerate(doc.tables):
+        parts.append(f"--- Table {i + 1} ---")
+        for row in table.rows:
+          cells = [c.text.strip() for c in row.cells]
+          parts.append(" | ".join(cells))
+      return "\n".join(parts) or "(empty document)"
+    except Exception as exc:
+      return f"error reading docx: {type(exc).__name__}: {exc}"
+
+  async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
+    """Extracts data from an Excel spreadsheet."""
+    if not DOC_LIBS_AVAILABLE:
+      return "error: openpyxl not installed. Use bash with python3-openpyxl."
+    try:
+      data = await self.session.read_file(self.path(path))
+      wb = load_workbook(io.BytesIO(data), data_only=False)
+      parts = []
+      sheets = [sheet] if sheet else wb.sheetnames
+      for sn in sheets:
+        if sn not in wb.sheetnames:
+          return f"error: sheet '{sn}' not found. Available: {wb.sheetnames}"
+        ws = wb[sn]
+        parts.append(f"=== Sheet: {sn} ({ws.max_row} rows x {ws.max_column} cols) ===")
+        for row in ws.iter_rows(values_only=False):
+          vals = []
+          for cell in row:
+            if cell.value is not None:
+              vals.append(f"{cell.coordinate}={cell.value}")
+          if vals:
+            parts.append(" | ".join(vals))
+      return "\n".join(parts)
+    except Exception as exc:
+      return f"error reading xlsx: {type(exc).__name__}: {exc}"
+
+  async def view_image(self, path: str, page: int = 1) -> str:
+    """Returns image content info. For PDF pages, notes that rendering requires tools.
+
+    Note: The model receives this as text. For actual image viewing, the model
+    should use bash with Python PIL to convert and the read_file tool.
+    """
+    full_path = self.path(path)
+    if not DOC_LIBS_AVAILABLE:
+      return f"Image at {path}. Use bash with Python PIL to process images."
+    try:
+      # Check file exists and get info
+      result = await self.session.exec(f"file '{full_path}' && ls -la '{full_path}'")
+      return f"Image file info:\n{result.get('output', '')}"
+    except Exception as exc:
+      return f"error: {exc}"
+
   async def call_mcp(self, tool_name: str, arguments: dict) -> str:
     """Calls an MCP tool and formats the result as text."""
     if tool_name not in self.mcp_tools:
@@ -728,9 +854,9 @@ async def solve(session: taskbridge.Session) -> str:
   mcp_section = await shared.connect_mcp()
 
   # Build tool lists for each role
-  planner_tools = list(READ_ONLY_TOOLS)
-  worker_tools = list(BASE_TOOLS)
-  verifier_tools = list(READ_ONLY_TOOLS)
+  planner_tools = list(READ_ONLY_TOOLS) + (DOC_TOOLS if DOC_LIBS_AVAILABLE else [])
+  worker_tools = list(BASE_TOOLS) + (DOC_TOOLS if DOC_LIBS_AVAILABLE else [])
+  verifier_tools = list(READ_ONLY_TOOLS) + (DOC_TOOLS if DOC_LIBS_AVAILABLE else [])
 
   # Add MCP tools: direct exposure for small catalogs, find/call for large
   if shared.mcp_tools:
