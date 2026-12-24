@@ -88,6 +88,9 @@ A plan for the task follows the task; use it, and correct it where the files sho
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+- Distinguish given information, derived values, and your assumptions. Record units for every quantity.
+- Satisfy all hard constraints (safety, feasibility) before optimizing any objective.
+- Cross-reference between drawings, specifications, and schedules. Check for inconsistencies.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the container, so they are real files of that format.
@@ -96,7 +99,14 @@ How to work:
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) and the key results. That answer is graded together with your files."""
 
-VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed. Do not create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix."""
+VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check it against the task:
+- The path and format of each deliverable
+- Every part the task asks for is present
+- Key numbers are recomputed and match
+- Units are consistent
+- Hard constraints are satisfied
+- Cross-references between documents are consistent
+Do not create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix."""
 
 MCP_DIRECT = """
 
@@ -636,6 +646,40 @@ class SharedState:
       parts.append(json.dumps(result["structuredContent"]))
     text = "\n".join(parts) or "(no content)"
     return f"error: {text}" if result.get("isError") else text
+
+  async def verify_deliverables(self, paths: list[str]) -> str:
+    """Checks that deliverable files exist, are non-empty, and are readable.
+
+    Args:
+      paths: List of file paths to verify (relative to workdir or absolute)
+
+    Returns:
+      Verification report as text
+    """
+    report = []
+    all_ok = True
+    for path in paths:
+      full_path = self.path(path)
+      try:
+        result = await self.session.exec(f"test -f '{full_path}' && echo 'EXISTS' || echo 'MISSING'")
+        exists = "EXISTS" in result.get("output", "")
+        if not exists:
+          report.append(f"  MISSING: {path}")
+          all_ok = False
+          continue
+        # Check file size
+        size_result = await self.session.exec(f"stat -c %s '{full_path}' 2>/dev/null || echo 0")
+        size = int(size_result.get("output", "0").strip() or 0)
+        if size == 0:
+          report.append(f"  EMPTY: {path} (0 bytes)")
+          all_ok = False
+        else:
+          report.append(f"  OK: {path} ({size} bytes)")
+      except Exception as exc:
+        report.append(f"  ERROR: {path} ({exc})")
+        all_ok = False
+    status = "ALL DELIVERABLES VERIFIED" if all_ok else "SOME DELIVERABLES MISSING OR INVALID"
+    return f"{status}:\n" + "\n".join(report)
 
   async def compact(self, force: bool = False) -> bool:
     """Compacts conversation history. No-op for shared state (roles manage their own)."""
