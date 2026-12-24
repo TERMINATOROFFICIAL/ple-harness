@@ -633,6 +633,75 @@ def test_validate_cad_unsupported():
   assert "unsupported" in result.lower() or "error" in result.lower()
 
 
+def test_verify_calc_safe_evaluator():
+  """Tests that verify_calc uses safe AST evaluation, not arbitrary Python."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Valid math expressions should work
+  result = run(shared.verify_calc("2 + 2"))
+  assert "Result: 4" in result
+  result = run(shared.verify_calc("10 * 6**2 / 8"))
+  assert "Result: 45.0" in result
+  result = run(shared.verify_calc("sqrt(16)"))
+  assert "Result: 4.0" in result
+  result = run(shared.verify_calc("pi * 2"))
+  assert "Result:" in result
+  # Malicious expressions should be rejected
+  malicious = [
+      "__import__('os').system('rm -f out/report.md')",
+      "open('/etc/passwd').read()",
+      "eval('1+1')",
+      "exec('print(1)')",
+      "globals()",
+      "[x for x in range(10)]",
+      "lambda x: x",
+  ]
+  for expr in malicious:
+    result = run(shared.verify_calc(expr))
+    assert "Error" in result, f"Expression '{expr}' should be rejected, got: {result}"
+
+
+def test_bearing_capacity_correct():
+  """Tests that bearing capacity uses correct Terzaghi factors."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # phi = 0 (purely cohesive soil)
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bearing_capacity", "c": 50, "q": 0, "gamma": 18,
+      "B": 2, "phi": 0
+  }))
+  assert "Nc=5.14" in result
+  assert "Nq=1.00" in result
+  assert "Nγ=0.00" in result
+  # phi = 30 degrees
+  result = run(shared.validate_engineering("load_calc", {
+      "calc": "bearing_capacity", "c": 0, "q": 0, "gamma": 18,
+      "B": 2, "phi": 30
+  }))
+  assert "Factors:" in result
+  assert "q_ult" in result
+  assert "q_allow" in result
+
+
+def test_read_only_blocks_command_chaining():
+  """Tests that bash command chaining is blocked in read-only mode."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  malicious = [
+      "ls; rm -f out/report.md",
+      "ls && rm -f out/report.md",
+      "ls || rm -f out/report.md",
+      "cat file | rm -f out/report.md",
+      "ls $(rm -f out/report.md)",
+      "ls `rm -f out/report.md`",
+      "python3 -c \"__import__('os').system('rm -f out/report.md')\"",
+  ]
+  for cmd in malicious:
+    result = run(agent.run_tool("bash", {"command": cmd}))
+    assert "not allowed" in result, f"Command '{cmd}' should be blocked, got: {result}"
+
+
 def test_deadline_annotation_handles_list_content():
   """Test that deadline annotation doesn't corrupt list-based content."""
   session = MockSession()

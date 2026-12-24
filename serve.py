@@ -700,7 +700,13 @@ class RoleAgent:
             return f"error: {name} is not allowed in this role"
           if name == "bash":
             cmd = args.get("command", "").strip()
-            # First check: block redirect operators and pipe-to-file
+            # Block command chaining operators (;, &&, ||, |)
+            if re.search(r"[;&|]", cmd):
+              return f"error: bash command chaining is not allowed in read-only mode"
+            # Block command substitution $(...) and backticks
+            if re.search(r"\$\(|`", cmd):
+              return f"error: bash command substitution is not allowed in read-only mode"
+            # Block redirect operators
             if re.search(r">\s*[^&]|>>", cmd):
               return f"error: bash command with output redirection is not allowed in read-only mode"
             # Allowlist of safe read-only bash commands for planner/verifier
@@ -713,10 +719,15 @@ class RoleAgent:
             is_safe = any(cmd.startswith(p) or cmd == p for p in safe_prefixes)
             if not is_safe:
               return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode (allowlist)"
-            # Additional check: block python3 commands that write files
+            # Additional check: block python3 commands that write files or import modules
             if cmd.startswith("python3"):
-              write_keywords = ["open(", "write", "save", "remove", "unlink", "mkdir", "touch", ".write("]
-              for kw in write_keywords:
+              dangerous_keywords = [
+                  "open(", "write", "save", "remove", "unlink", "mkdir", "touch",
+                  ".write(", "__import__", "import os", "import subprocess",
+                  "import sys", "os.", "subprocess.", "eval(", "exec(",
+                  "globals(", "locals(", "vars(", "dir(",
+              ]
+              for kw in dangerous_keywords:
                 if kw in cmd:
                   return f"error: python3 command containing '{kw}' is not allowed in read-only mode"
         result = await handler(**args)
@@ -1599,22 +1610,41 @@ class SharedState:
           return f"Settlement (Terzaghi): S = {S*1000:.2f} mm (q={q} kPa, B={B} m, E={E} kPa)"
 
         elif calc_type == "bearing_capacity":
-          # Terzaghi: q_ult = c*Nc + q*Nq + 0.5*γ*B*Nγ
+          # Terzaghi bearing capacity: q_ult = c*Nc + q*Nq + 0.5*γ*B*Nγ
+          # Uses proper bearing capacity factor relationships
+          import math
           c = values.get("c", 0)  # kPa (cohesion)
-          q = values.get("q", 0)  # kPa (surcharge)
-          gamma = values.get("gamma", 18)  # kN/m³ (unit weight)
+          q = values.get("q", 0)  # kPa (surcharge at foundation level)
+          gamma = values.get("gamma", 18)  # kN/m³ (unit weight of soil)
           B = values.get("B")  # m (footing width)
           phi = values.get("phi", 30)  # degrees (friction angle)
           if B is None:
             return "error: B (m) is required"
           B, phi = float(B), float(phi)
-          phi_rad = phi * 3.14159265359 / 180
-          # Bearing capacity factors (simplified)
-          Nq = 3.14159265359 * (3 + phi) / 2  # approx
-          Nc = (Nq - 1) / 3.14159265359
-          Nγ = max(0, (Nq - 1) * 0.5)
-          q_ult = float(c) * Nc + float(q) * Nq + 0.5 * float(gamma) * B * Nγ
-          return f"Bearing capacity (Terzaghi approx): q_ult = {q_ult:.1f} kPa (φ={phi}°, B={B} m)"
+          c, q, gamma = float(c), float(q), float(gamma)
+          phi_rad = math.radians(phi)
+
+          # Terzaghi bearing capacity factors
+          if phi == 0:
+            # Purely cohesive soil (φ = 0)
+            Nc = 5.14
+            Nq = 1.0
+            Nγ = 0.0
+          else:
+            tan_phi = math.tan(phi_rad)
+            Nq = math.exp(math.pi * tan_phi) * math.tan(math.pi/4 + phi_rad/2) ** 2
+            Nc = (Nq - 1) / tan_phi
+            Nγ = 2 * (Nq + 1) * tan_phi  # Common approximation (Terzaghi)
+
+          q_ult = c * Nc + q * Nq + 0.5 * gamma * B * Nγ
+          q_allow = q_ult / 3.0  # Typical factor of safety = 3
+          return (
+              f"Bearing capacity (Terzaghi):\n"
+              f"  Factors: Nc={Nc:.2f}, Nq={Nq:.2f}, Nγ={Nγ:.2f}\n"
+              f"  q_ult = {q_ult:.1f} kPa\n"
+              f"  q_allow (FS=3) = {q_allow:.1f} kPa\n"
+              f"  (c={c} kPa, q={q} kPa, γ={gamma} kN/m³, B={B} m, φ={phi}°)"
+          )
 
         elif calc_type == "earthwork":
           # Volume = Length * Width * Depth
@@ -1821,21 +1851,93 @@ class SharedState:
     return f"{status}:\n" + "\n".join(report)
 
   async def verify_calc(self, expression: str) -> str:
-    """Evaluates a Python expression in the task container for calculation verification.
+    """Safely evaluates a mathematical expression using AST whitelist.
+
+    Only allows: numeric constants, basic arithmetic (+, -, *, /, **, %),
+    parentheses, and approved math functions (sqrt, abs, min, max, round,
+    pow). Rejects imports, attribute access, function calls to unknown
+    functions, and all other Python constructs.
 
     Args:
-      expression: Python expression to evaluate (e.g., '2 * 3.14 * 5')
+      expression: Mathematical expression (e.g., '2 * 3.14 * 5')
 
     Returns:
       The result or an error message
     """
+    import ast
+    import math
+
+    # Approved functions and constants
+    ALLOWED_FUNCS = {
+        "sqrt": math.sqrt,
+        "abs": abs,
+        "min": min,
+        "max": max,
+        "round": round,
+        "pow": pow,
+        "floor": math.floor,
+        "ceil": math.ceil,
+    }
+    ALLOWED_CONSTS = {
+        "pi": math.pi,
+        "e": math.e,
+        "tau": math.tau,
+    }
+
+    def safe_eval(node):
+      if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)):
+          return node.value
+        raise ValueError(f"Unsupported constant type: {type(node.value)}")
+      elif isinstance(node, ast.BinOp):
+        left = safe_eval(node.left)
+        right = safe_eval(node.right)
+        if isinstance(node.op, ast.Add):
+          return left + right
+        elif isinstance(node.op, ast.Sub):
+          return left - right
+        elif isinstance(node.op, ast.Mult):
+          return left * right
+        elif isinstance(node.op, ast.Div):
+          return left / right
+        elif isinstance(node.op, ast.Pow):
+          return left ** right
+        elif isinstance(node.op, ast.Mod):
+          return left % right
+        elif isinstance(node.op, ast.FloorDiv):
+          return left // right
+        raise ValueError(f"Unsupported operator: {type(node.op).__name__}")
+      elif isinstance(node, ast.UnaryOp):
+        operand = safe_eval(node.operand)
+        if isinstance(node.op, ast.USub):
+          return -operand
+        elif isinstance(node.op, ast.UAdd):
+          return +operand
+        raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
+      elif isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name):
+          raise ValueError("Only simple function names allowed")
+        func_name = node.func.id
+        if func_name not in ALLOWED_FUNCS:
+          raise ValueError(f"Function '{func_name}' not allowed")
+        args = [safe_eval(arg) for arg in node.args]
+        if node.keywords:
+          raise ValueError("Keyword arguments not allowed")
+        return ALLOWED_FUNCS[func_name](*args)
+      elif isinstance(node, ast.Name):
+        if node.id in ALLOWED_CONSTS:
+          return ALLOWED_CONSTS[node.id]
+        raise ValueError(f"Name '{node.id}' not allowed")
+      elif isinstance(node, ast.Expression):
+        return safe_eval(node.body)
+      raise ValueError(f"Unsupported node type: {type(node).__name__}")
+
     try:
-      # Use python3 to evaluate the expression safely with shlex.quote
-      cmd = f"python3 -c {shlex.quote(f'print({expression})')}"
-      result = await self.session.exec(cmd, timeout_sec=30)
-      if result.get("exit_code") == 0:
-        return f"Result: {result.get('output', '').strip()}"
-      return f"Error: {result.get('output', 'Unknown error').strip()}"
+      tree = ast.parse(expression, mode="eval")
+      result = safe_eval(tree)
+      return f"Result: {result}"
+    except (ValueError, SyntaxError, ZeroDivisionError) as exc:
+      return f"Error: {exc}"
     except Exception as exc:
       return f"Error: {type(exc).__name__}: {exc}"
 
