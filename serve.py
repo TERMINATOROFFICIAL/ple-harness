@@ -263,8 +263,14 @@ def marked(messages):
               "cache_control": {"type": "ephemeral"},
           }],
       }
-    else:
-      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+    elif isinstance(content, list):
+      # Already in Claude format - add cache_control to last content block
+      new_content = list(content)
+      if new_content and isinstance(new_content[-1], dict):
+        new_content[-1] = {**new_content[-1], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": new_content}
+    # Skip messages with None content (e.g., tool calls only) - don't add
+    # invalid top-level cache_control
   return out
 
 
@@ -290,7 +296,12 @@ class Reply:
     self._last = None
 
   def add_call(self, part):
-    """Adds one streamed tool-call delta to the accumulated calls."""
+    """Adds one streamed tool-call delta to the accumulated calls.
+
+    Groups deltas by index, or by id when index is omitted. Deltas with
+    neither continue the most recent call only if they don't start a new
+    function (i.e., no new name provided).
+    """
     index = getattr(part, "index", None)
     call_id = getattr(part, "id", None) or ""
     function = getattr(part, "function", None)
@@ -300,8 +311,21 @@ class Reply:
     key = self._by_index.get(index) if index is not None else None
     if key is None and call_id:
       key = self._by_id.get(call_id)
+    # Only fall back to _last if this delta doesn't start a new function.
+    # A delta with a new name but no id/index is a new call, not a continuation.
     if key is None:
-      key = self._last if self._last is not None else len(self.calls)
+      if name and self._last is not None:
+        last_call = self.calls.get(self._last)
+        if last_call and last_call["name"] != name:
+          # New function name = new call, don't merge with last
+          key = len(self.calls)
+        else:
+          key = self._last
+      elif self._last is not None and not name and not call_id and index is None:
+        # Pure argument continuation for the last call
+        key = self._last
+      else:
+        key = len(self.calls)
 
     if key not in self.calls:
       self.calls[key] = {"id": call_id, "name": name, "arguments": args}
@@ -409,6 +433,81 @@ class RoleAgent:
     """Estimates prompt token count at four JSON characters per token."""
     return sum(len(json.dumps(m)) for m in self.messages) // 4
 
+  def learn_context(self, error: str) -> bool:
+    """Extracts context window and prompt token counts from error message."""
+    window, prompt = WINDOW_RE.search(error), PROMPT_RE.search(error)
+    if window:
+      self.shared.context_window = int(next(g for g in window.groups() if g))
+    if prompt:
+      self.prompt_tokens = int(next(g for g in prompt.groups() if g))
+    return bool(prompt and self.shared.context_window)
+
+  def unread(self) -> list[dict]:
+    """Returns tool result messages appended after the last assistant turn."""
+    last = max(
+        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+        default=0,
+    )
+    return [m for m in self.messages[last:] if m["role"] == "tool"]
+
+  async def compact(self, force: bool = False) -> bool:
+    """Compacts conversation history via truncation and summarization.
+
+    First truncates older read tool outputs. If that is insufficient,
+    summarizes older turns via a model call.
+
+    Args:
+      force: Whether compaction was triggered by a context-full error.
+
+    Returns:
+      True if any tool results were truncated or turns were summarized.
+    """
+    unread = {id(m) for m in self.unread()}
+    results = [(n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"]
+    cuts = []
+    keep_recent = 8
+    for n, m in results if force else results[:-keep_recent]:
+      if len(m["content"]) > 600 and id(m) not in unread:
+        m["content"] = (
+            m["content"][:400]
+            + "\n[... removed to save context; run the tool again if needed ...]"
+        )
+        cuts.append(n)
+    if cuts:
+      await self.session.log(f"context: cut {len(cuts)} old tool results")
+      self.prompt_tokens = self.estimate_prompt_tokens()
+      if not force:
+        return True
+    # If forced and still too large, summarize older turns
+    cut = len(self.messages) - 6
+    while cut > 3 and self.messages[cut]["role"] == "tool":
+      cut -= 1
+    if cut < 10:
+      return bool(cuts)
+    try:
+      notes_reply = await self.stream_completion(
+          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
+          tool_choice="none",
+      )
+    except Exception as exc:
+      await self.session.log(f"context: notes failed ({str(exc)[:200]})")
+      return bool(cuts)
+    text = notes_reply.text.strip()
+    if not text:
+      await self.session.log("context: notes empty, keeping turns")
+      return bool(cuts)
+    self.messages = (
+        self.messages[:2]
+        + [{
+            "role": "user",
+            "content": "Your notes on the work so far (earlier turns were removed to save context):\n" + text,
+        }]
+        + self.messages[cut:]
+    )
+    await self.session.log(f"context: replaced {cut - 2} messages with notes")
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    return True
+
   async def run_tool(self, name: str, args: dict) -> str:
     """Dispatches a tool call. Delegates to shared for MCP tools."""
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
@@ -431,10 +530,24 @@ class RoleAgent:
           "view_image": self.shared.view_image,
       }.get(name)
       if handler:
-        if self.read_only and name in ("write_file", "edit_file"):
-          return f"error: {name} is not allowed in this role"
+        if self.read_only:
+          if name in ("write_file", "edit_file"):
+            return f"error: {name} is not allowed in this role"
+          if name == "bash":
+            cmd = args.get("command", "")
+            # Block commands that write/modify files in read-only mode
+            write_patterns = [
+                r">\s*[^&]", r">>", r"\brm\b", r"\bmv\b", r"\bcp\b",
+                r"\btouch\b", r"\bmkdir\b", r"\btee\b", r"\bdd\b",
+                r"\bsed\s+-[ie]", r"\bchmod\b", r"\bchown\b",
+            ]
+            for pattern in write_patterns:
+                if re.search(pattern, cmd):
+                  return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode"
         return clip(await handler(**args))
       if name in self.shared.mcp_tools:
+        if self.read_only:
+          return f"error: MCP tools are not allowed in this role"
         return clip(await self.shared.call_mcp(name, args))
       return f"error: there is no tool named {name}"
     except taskbridge.TaskError as exc:
@@ -447,7 +560,8 @@ class RoleAgent:
     status = getattr(exc, "status_code", None)
     error_str = str(exc)
     if status == 400 and CONTEXT_FULL.search(error_str):
-      return await self.shared.compact(force=True)
+      self.learn_context(error_str)
+      return await self.compact(force=True)
     wait = next(waits, None)
     if wait is None or not (status is None or status in (408, 409, 429) or status >= 500):
       return False
@@ -513,14 +627,17 @@ class RoleAgent:
       if final and text:
         self.session.final_message = text
       if wrap_up or not reply.calls:
-        if reply.calls:
-          # Calls made at wrap-up are not run
-          pass
+        if wrap_up and reply.calls:
+          # Remove orphaned tool_calls from the last message - they won't be run
+          if self.messages and self.messages[-1].get("tool_calls"):
+            self.messages[-1] = {
+                k: v for k, v in self.messages[-1].items() if k != "tool_calls"
+            }
+            if not self.messages[-1].get("content"):
+              self.messages.pop()  # Remove empty assistant message
         if wrap_up or (reply.text and reply.finish != "length") or nudges == MAX_NUDGES:
           return text
         nudges, head = nudges + 1, text
-        if reply.text:
-          pass  # Already appended via reply.message()
         self.messages.append({
             "role": "user",
             "content": (
@@ -531,27 +648,35 @@ class RoleAgent:
         })
         continue
       nudges, head = 0, ""
-      # Execute independent tool calls in parallel
+      # Execute independent tool calls in parallel (max 4 concurrent)
+      semaphore = asyncio.Semaphore(4)
+
       async def execute_call(call, args, idx):
-        await self.session.log(f"{call['name']} {call['arguments'][:200]}")
-        result = (
-            await self.run_tool(call["name"], args)
-            if isinstance(args, dict)
-            else args
-        )
-        return {"role": "tool", "tool_call_id": call["id"] or f"call_{idx}", "content": result}
+        async with semaphore:
+          await self.session.log(f"{call['name']} {call['arguments'][:200]}")
+          result = (
+              await self.run_tool(call["name"], args)
+              if isinstance(args, dict)
+              else args
+          )
+          call_id = call["id"] or f"call_{idx}"
+          return {"role": "tool", "tool_call_id": call_id, "content": result}
 
       tasks = [
           execute_call(call, args, len(self.messages) + i)
           for i, (call, args) in enumerate(zip(reply.calls.values(), arguments))
       ]
       results = await asyncio.gather(*tasks, return_exceptions=True)
-      for i, result in enumerate(results):
+      for i, (call, result) in enumerate(zip(reply.calls.values(), results)):
         if isinstance(result, Exception):
-          result = {"role": "tool", "tool_call_id": f"call_{i}", "content": f"error: {result}"}
+          call_id = call["id"] or f"call_{len(self.messages) + i}"
+          result = {"role": "tool", "tool_call_id": call_id, "content": f"error: {result}"}
         self.messages.append(result)
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int((self.session.time_left() - until) // 60)} minutes left for this step]"
+      # Trigger compaction if prompt is getting large
+      if self.prompt_tokens > COMPACT_AT_TOKENS:
+        await self.compact()
 
   async def _stream_with_timeout(self, timeout):
     """Wrapper for stream_completion with timeout handling."""
@@ -825,10 +950,6 @@ class SharedState:
       return f"Error: {result.get('output', 'Unknown error').strip()}"
     except Exception as exc:
       return f"Error: {type(exc).__name__}: {exc}"
-
-  async def compact(self, force: bool = False) -> bool:
-    """Compacts conversation history. No-op for shared state (roles manage their own)."""
-    return False
 
 
 async def solve(session: taskbridge.Session) -> str:
