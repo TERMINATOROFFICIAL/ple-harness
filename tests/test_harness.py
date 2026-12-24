@@ -772,6 +772,49 @@ def test_image_compaction():
   assert remaining_images <= 2, f"Expected <= 2 images, got {remaining_images}"
 
 
+def test_read_only_blocks_find_exec():
+  """Tests that find -exec is blocked in read-only mode."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  malicious = [
+      "find . -exec touch /tmp/bypass +",
+      "find . -name '*.txt' -exec rm {} \\;",
+      "find / -type f -delete",
+  ]
+  for cmd in malicious:
+    result = run(agent.run_tool("bash", {"command": cmd}))
+    assert "not allowed" in result, f"Command '{cmd}' should be blocked, got: {result}"
+
+
+def test_read_only_blocks_newline():
+  """Tests that newline-separated commands are blocked."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  result = run(agent.run_tool("bash", {"command": "ls\nrm -f /tmp/file"}))
+  assert "not allowed" in result
+
+
+def test_read_only_blocks_shared_state_mutation():
+  """Tests that read-only roles cannot mutate shared state."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.READ_ONLY_TOOLS, "test", read_only=True)
+  # facts_ledger add should be blocked
+  result = run(agent.run_tool("facts_ledger", {"action": "add", "category": "test", "fact": "test"}))
+  assert "not allowed" in result
+  # facts_ledger clear should be blocked
+  result = run(agent.run_tool("facts_ledger", {"action": "clear"}))
+  assert "not allowed" in result
+  # facts_ledger get should be allowed
+  result = run(agent.run_tool("facts_ledger", {"action": "get"}))
+  assert "not allowed" not in result
+  # register_deliverable should be blocked
+  result = run(agent.run_tool("register_deliverable", {"path": "test.md", "format": "md"}))
+  assert "not allowed" in result
+
+
 def test_deadline_annotation_handles_list_content():
   """Test that deadline annotation doesn't corrupt list-based content."""
   session = MockSession()

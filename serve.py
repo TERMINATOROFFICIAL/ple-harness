@@ -721,8 +721,18 @@ class RoleAgent:
         if self.read_only:
           if name in ("write_file", "edit_file"):
             return f"error: {name} is not allowed in this role"
+          # Block shared state mutation for read-only roles
+          if name == "facts_ledger":
+            action = args.get("action", "")
+            if action in ("add", "clear"):
+              return f"error: facts_ledger '{action}' is not allowed in read-only mode (read 'get' only)"
+          if name == "register_deliverable":
+            return f"error: register_deliverable is not allowed in read-only mode"
           if name == "bash":
             cmd = args.get("command", "").strip()
+            # Block newline-separated commands
+            if "\n" in cmd or "\r" in cmd:
+              return f"error: multi-line bash commands are not allowed in read-only mode"
             # Block command chaining operators (;, &&, ||, |)
             if re.search(r"[;&|]", cmd):
               return f"error: bash command chaining is not allowed in read-only mode"
@@ -732,14 +742,25 @@ class RoleAgent:
             # Block redirect operators
             if re.search(r">\s*[^&]|>>", cmd):
               return f"error: bash command with output redirection is not allowed in read-only mode"
+            # Block find -exec and other dangerous find options
+            if re.search(r"\bfind\b.*\s-exec\b", cmd):
+              return f"error: find -exec is not allowed in read-only mode"
             # Allowlist of safe read-only bash commands for planner/verifier
             safe_prefixes = [
                 "ls", "cat", "head", "tail", "less", "more", "file",
-                "stat", "wc", "grep", "find", "which", "echo",
+                "stat", "wc", "grep", "which", "echo",
                 "pwd", "tree", "du", "df", "md5sum", "sha256sum",
-                "python3 -c",
             ]
+            # Note: find and python3 are handled separately with stricter checks
             is_safe = any(cmd.startswith(p) or cmd == p for p in safe_prefixes)
+            if cmd.startswith("find"):
+              # find is allowed only for listing/searching, not execution
+              if "-exec" in cmd or "-delete" in cmd or "-fls" in cmd or "-fprint" in cmd:
+                return f"error: find with execution/deletion options is not allowed in read-only mode"
+              is_safe = True
+            if cmd.startswith("python3"):
+              # python3 is handled by the dangerous keywords check below
+              is_safe = True
             if not is_safe:
               return f"error: bash command '{cmd[:50]}...' is not allowed in read-only mode (allowlist)"
             # Additional check: block python3 commands that write files or import modules
@@ -748,7 +769,8 @@ class RoleAgent:
                   "open(", "write", "save", "remove", "unlink", "mkdir", "touch",
                   ".write(", "__import__", "import os", "import subprocess",
                   "import sys", "os.", "subprocess.", "eval(", "exec(",
-                  "globals(", "locals(", "vars(", "dir(",
+                  "globals(", "locals(", "vars(", "dir(", "__builtins__",
+                  "getattr(", "setattr(", "delattr(",
               ]
               for kw in dangerous_keywords:
                 if kw in cmd:
@@ -808,6 +830,8 @@ class RoleAgent:
       The final text response
     """
     nudges, head, waits = 0, "", iter(RETRY_WAITS)
+    incomplete_count = 0  # Track incomplete streams for bounded recovery
+    MAX_INCOMPLETE = 3
     while True:
       left = self.session.time_left()
       wrap_up = left is not None and left < until
@@ -834,7 +858,15 @@ class RoleAgent:
         raise
       waits = iter(RETRY_WAITS)
       if reply.finish is None:
+        incomplete_count += 1
+        await self.session.log(f"incomplete stream (attempt {incomplete_count}/{MAX_INCOMPLETE})")
+        if incomplete_count >= MAX_INCOMPLETE:
+          await self.session.log("too many incomplete streams, returning partial result")
+          return head or self.session.final_message or "Stream ended unexpectedly."
+        # Brief backoff before retry
+        await asyncio.sleep(2)
         continue
+      incomplete_count = 0  # Reset on successful completion
       arguments = []
       for call in reply.calls.values():
         try:
@@ -1008,53 +1040,52 @@ class SharedState:
       return f"error: unsupported file type. Expected .dxf or .ifc, got: {full_path}"
 
     if is_dxf:
-      # DXF validation using ezdxf
-      script = (
-          "import sys, json; "
-          "check = sys.argv[2]; "
-          "try: "
-          "    import ezdxf; "
-          "    doc = ezdxf.readfile(sys.argv[1]); "
-          "    if check == 'info': "
-          "        print(json.dumps({'type': 'DXF', 'version': doc.dxfversion, 'entities': len(doc.entitydb)})); "
-          "    elif check == 'entities': "
-          "        counts = {}; "
-          "        [counts.__setitem__(e.dxftype(), counts.get(e.dxftype(), 0) + 1) for e in doc.entitydb]; "
-          "        print(json.dumps(counts, indent=2)); "
-          "    elif check == 'bounds': "
-          "        from ezdxf import bbox; "
-          "        extents = bbox.extents(doc.modelspace()); "
-          "        print(json.dumps({'min': list(extents.extmin), 'max': list(extents.extmax)})); "
-          "    elif check == 'validate': "
-          "        auditor = doc.audit(); "
-          "        print(json.dumps({'errors': len(auditor.errors), 'fixes': len(auditor.fixes)})); "
-          "except ImportError: "
-          "    print('ezdxf not installed in task container'); "
-          "except Exception as e: "
-          "    print(f'DXF error: {e}')"
-      )
+      # DXF validation using ezdxf — proper multi-line script
+      script = """import sys, json
+check = sys.argv[2]
+try:
+    import ezdxf
+    doc = ezdxf.readfile(sys.argv[1])
+    if check == 'info':
+        print(json.dumps({'type': 'DXF', 'version': doc.dxfversion, 'entities': len(doc.entitydb)}))
+    elif check == 'entities':
+        counts = {}
+        for e in doc.entitydb:
+            t = e.dxftype()
+            counts[t] = counts.get(t, 0) + 1
+        print(json.dumps(counts, indent=2))
+    elif check == 'bounds':
+        from ezdxf import bbox
+        extents = bbox.extents(doc.modelspace())
+        print(json.dumps({'min': list(extents.extmin), 'max': list(extents.extmax)}))
+    elif check == 'validate':
+        auditor = doc.audit()
+        print(json.dumps({'errors': len(auditor.errors), 'fixes': len(auditor.fixes)}))
+except ImportError:
+    print('ezdxf not installed in task container')
+except Exception as e:
+    print(f'DXF error: {e}')"""
     else:
-      # IFC validation using ifcopenshell
-      script = (
-          "import sys, json; "
-          "check = sys.argv[2]; "
-          "try: "
-          "    import ifcopenshell; "
-          "    ifc = ifcopenshell.open(sys.argv[1]); "
-          "    if check == 'info': "
-          "        print(json.dumps({'type': 'IFC', 'version': ifc.schema, 'products': len(ifc.by_type('IfcProduct'))})); "
-          "    elif check == 'entities': "
-          "        counts = {}; "
-          "        for p in ifc.by_type('IfcProduct'): "
-          "            t = p.is_a(); counts[t] = counts.get(t, 0) + 1; "
-          "        print(json.dumps(counts, indent=2)); "
-          "    elif check == 'validate': "
-          "        print(json.dumps({'status': 'valid', 'schema': ifc.schema})); "
-          "except ImportError: "
-          "    print('ifcopenshell not installed in task container'); "
-          "except Exception as e: "
-          "    print(f'IFC error: {e}')"
-      )
+      # IFC validation using ifcopenshell — proper multi-line script
+      script = """import sys, json
+check = sys.argv[2]
+try:
+    import ifcopenshell
+    ifc = ifcopenshell.open(sys.argv[1])
+    if check == 'info':
+        print(json.dumps({'type': 'IFC', 'version': ifc.schema, 'products': len(ifc.by_type('IfcProduct'))}))
+    elif check == 'entities':
+        counts = {}
+        for p in ifc.by_type('IfcProduct'):
+            t = p.is_a()
+            counts[t] = counts.get(t, 0) + 1
+        print(json.dumps(counts, indent=2))
+    elif check == 'validate':
+        print(json.dumps({'status': 'valid', 'schema': ifc.schema}))
+except ImportError:
+    print('ifcopenshell not installed in task container')
+except Exception as e:
+    print(f'IFC error: {e}')"""
 
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(check_type)}"
     result = await self.session.exec(cmd, timeout_sec=120)
@@ -1434,15 +1465,18 @@ class SharedState:
       if ".pdf" in full_path.lower():
         # Render PDF page to image using PyMuPDF, then OCR
         # Uses sys.argv to avoid Python source injection
+        # Uses unique temp file to avoid race conditions with parallel calls
+        import uuid
+        tmp_file = f"/tmp/ocr_{uuid.uuid4().hex[:8]}.png"
         script = (
             "import sys; "
             "import fitz; "
             "doc = fitz.open(sys.argv[1]); "
             "page = doc[int(sys.argv[2]) - 1]; "
             "pix = page.get_pixmap(dpi=200); "
-            "pix.save('/tmp/ocr_page.png')"
+            f"pix.save('{tmp_file}')"
         )
-        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} && tesseract /tmp/ocr_page.png stdout -l {shlex.quote(lang)} 2>/dev/null"
+        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} && tesseract {tmp_file} stdout -l {shlex.quote(lang)} 2>/dev/null; rm -f {tmp_file}"
       else:
         # Direct image OCR
         cmd = f"tesseract {shlex.quote(full_path)} stdout -l {shlex.quote(lang)} 2>/dev/null"
