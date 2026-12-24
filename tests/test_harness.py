@@ -306,10 +306,10 @@ def test_verify_deliverables():
   session.set_file("out/empty.txt", "")
   shared = serve.SharedState(session)
   result = run(shared.verify_deliverables(["out/report.md", "out/empty.txt", "out/missing.txt"]))
-  assert "OK: out/report.md" in result, f"Expected OK for report.md, got: {result}"
-  assert "EMPTY: out/empty.txt" in result, f"Expected EMPTY for empty.txt, got: {result}"
-  assert "MISSING: out/missing.txt" in result, f"Expected MISSING for missing.txt, got: {result}"
-  assert "SOME DELIVERABLES MISSING" in result
+  assert "PASS: out/report.md" in result, f"Expected PASS for report.md, got: {result}"
+  assert "FAIL: out/empty.txt" in result, f"Expected FAIL for empty.txt, got: {result}"
+  assert "FAIL: out/missing.txt" in result, f"Expected FAIL for missing.txt, got: {result}"
+  assert "SOME DELIVERABLES FAILED" in result
 
 
 def test_verify_calc():
@@ -325,8 +325,8 @@ def test_check_deliverables_tool():
   shared = serve.SharedState(session)
   agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS + serve.DOC_TOOLS, "test")
   result = run(agent.run_tool("check_deliverables", {"paths": ["out/report.md", "out/missing.txt"]}))
-  assert "OK: out/report.md" in result
-  assert "MISSING: out/missing.txt" in result
+  assert "PASS: out/report.md" in result
+  assert "FAIL: out/missing.txt" in result
 
 
 def test_read_only_blocks_mcp_call():
@@ -559,6 +559,37 @@ def test_facts_ledger_provenance():
   assert "S-201.dxf" in result
   assert "p.S-201" in result
   assert "high" in result
+
+
+def test_register_deliverable():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = shared.register_deliverable("out/report.md", "md", "Must contain summary")
+  assert "Registered" in result
+  result = shared.register_deliverable("out/data.xlsx", "xlsx")
+  assert "Registered" in result
+  # Duplicate should be rejected
+  result = shared.register_deliverable("out/report.md", "md")
+  assert "already registered" in result
+  # Summary
+  summary = shared.get_deliverables_summary()
+  assert "out/report.md" in summary
+  assert "out/data.xlsx" in summary
+  assert "2" in summary
+
+
+def test_verify_deliverables_with_checklist():
+  session = MockSession()
+  session.set_file("out/report.md", "# Report")
+  shared = serve.SharedState(session)
+  # Register deliverables
+  shared.register_deliverable("out/report.md", "md")
+  shared.register_deliverable("out/missing.txt", "txt")
+  # Verify with empty paths list - should use checklist
+  result = run(shared.verify_deliverables([]))
+  assert "PASS: out/report.md" in result
+  assert "FAIL: out/missing.txt" in result
+  assert "SOME DELIVERABLES FAILED" in result
 
 
 def test_deadline_annotation_handles_list_content():

@@ -101,14 +101,14 @@ How to work:
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) and the key results. That answer is graded together with your files."""
 
-VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check it against the task:
-- The path and format of each deliverable
+VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, the deliverables checklist, and the engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check it against the task and checklist:
+- Each expected deliverable exists at the correct path with the correct format
 - Every part the task asks for is present
 - Key numbers are recomputed and match
 - Units are consistent
 - Hard constraints are satisfied
 - Cross-references between documents are consistent
-Do not create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix."""
+Do not create or change any file. For each deliverable, report its status: PASS, FAIL, or NOT_VERIFIED. If ALL deliverables and constraints PASS, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix."""
 
 MCP_DIRECT = """
 
@@ -306,6 +306,23 @@ DOC_TOOLS = [
         expression={
             "type": "string",
             "description": "Python expression to evaluate, e.g., '10 * 6**2 / 8'",
+        },
+    ),
+    tool(
+        "register_deliverable",
+        "Register an expected deliverable in the checklist. The verifier will check all registered deliverables. Use this to track what the task requires.",
+        ["path", "format"],
+        path={
+            "type": "string",
+            "description": "Expected file path (relative to workdir)",
+        },
+        format={
+            "type": "string",
+            "description": "Expected file format (e.g., 'docx', 'xlsx', 'pdf', 'ifc', 'md')",
+        },
+        required_contents={
+            "type": "string",
+            "description": "What the deliverable must contain (optional)",
         },
     ),
 ]
@@ -664,6 +681,7 @@ class RoleAgent:
           "validate_engineering": self.shared.validate_engineering,
           "facts_ledger": self.shared.facts_ledger_tool,
           "verify_calc": self.shared.verify_calc,
+          "register_deliverable": lambda path, format, required_contents="": self.shared.register_deliverable(path, format, required_contents),
       }.get(name)
       if handler:
         if self.read_only:
@@ -883,6 +901,38 @@ class SharedState:
     self.context_window = None
     self.prompt_tokens = 0
     self.facts_ledger: list[dict] = []  # Structured engineering facts
+    self.deliverables_checklist: list[dict] = []  # Expected deliverables from task
+
+  def set_deliverables(self, deliverables: list[dict]) -> None:
+    """Sets the deliverables checklist from the planner.
+
+    Each deliverable: {path, format, required_contents, validation}
+    """
+    self.deliverables_checklist = deliverables
+
+  def get_deliverables_summary(self) -> str:
+    """Returns a summary of the deliverables checklist."""
+    if not self.deliverables_checklist:
+      return "No deliverables checklist defined."
+    lines = ["=== Deliverables Checklist ==="]
+    for i, d in enumerate(self.deliverables_checklist, 1):
+      lines.append(f"{i}. {d.get('path', '?')} ({d.get('format', '?')})")
+      if d.get("required_contents"):
+        lines.append(f"   Contents: {d['required_contents']}")
+    return "\n".join(lines)
+
+  def register_deliverable(self, path: str, format: str, required_contents: str = "") -> str:
+    """Registers an expected deliverable in the checklist."""
+    # Check for duplicates
+    for d in self.deliverables_checklist:
+      if d.get("path") == path:
+        return f"Deliverable '{path}' already registered."
+    self.deliverables_checklist.append({
+        "path": path,
+        "format": format,
+        "required_contents": required_contents or None,
+    })
+    return f"Registered deliverable: {path} ({format}) — total: {len(self.deliverables_checklist)}"
 
   async def facts_ledger_tool(
       self, action: str, category: str = "", fact: str = "",
@@ -1591,36 +1641,55 @@ class SharedState:
   async def verify_deliverables(self, paths: list[str]) -> str:
     """Checks that deliverable files exist, are non-empty, and are readable.
 
+    If a deliverables checklist is set (by the planner), verifies ALL
+    expected deliverables, not just the paths provided. Reports per-item
+    PASS/FAIL/NOT_VERIFIED status.
+
     Args:
-      paths: List of file paths to verify (relative to workdir or absolute)
+      paths: List of file paths to verify (relative to workdir or absolute).
+             If empty and checklist exists, uses checklist paths.
 
     Returns:
-      Verification report as text
+      Verification report with per-deliverable status
     """
+    # Use checklist paths if no paths provided and checklist exists
+    if not paths and self.deliverables_checklist:
+      paths = [d.get("path", "") for d in self.deliverables_checklist if d.get("path")]
+    if not paths:
+      return "No deliverable paths provided and no checklist defined."
+
     report = []
     all_ok = True
     for path in paths:
       full_path = self.path(path)
       quoted = shlex.quote(full_path)
+      # Find checklist entry for this path
+      checklist_entry = next(
+          (d for d in self.deliverables_checklist if d.get("path") == path),
+          None,
+      )
+      label = path
+      if checklist_entry:
+        label = f"{path} [{checklist_entry.get('format', '?')}]"
       try:
         result = await self.session.exec(f"test -f {quoted} && echo 'EXISTS' || echo 'MISSING'")
         exists = "EXISTS" in result.get("output", "")
         if not exists:
-          report.append(f"  MISSING: {path}")
+          report.append(f"  FAIL: {label} — MISSING")
           all_ok = False
           continue
         # Check file size
         size_result = await self.session.exec(f"stat -c %s {quoted} 2>/dev/null || echo 0")
         size = int(size_result.get("output", "0").strip() or 0)
         if size == 0:
-          report.append(f"  EMPTY: {path} (0 bytes)")
+          report.append(f"  FAIL: {label} — EMPTY (0 bytes)")
           all_ok = False
         else:
-          report.append(f"  OK: {path} ({size} bytes)")
+          report.append(f"  PASS: {label} — {size} bytes")
       except Exception as exc:
-        report.append(f"  ERROR: {path} ({exc})")
+        report.append(f"  NOT_VERIFIED: {label} — {exc}")
         all_ok = False
-    status = "ALL DELIVERABLES VERIFIED" if all_ok else "SOME DELIVERABLES MISSING OR INVALID"
+    status = "ALL DELIVERABLES PASS" if all_ok else "SOME DELIVERABLES FAILED OR NOT VERIFIED"
     return f"{status}:\n" + "\n".join(report)
 
   async def verify_calc(self, expression: str) -> str:
@@ -1717,7 +1786,8 @@ async def solve(session: taskbridge.Session) -> str:
     if not time_for(until(CHECK_SHARE / 2)):
       break
     verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True)
-    review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## The engineer's summary\n{summary}"
+    checklist_summary = shared.get_deliverables_summary()
+    review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
     verdict = await verifier.run(until(CHECK_SHARE / 2))
     await session.log(f"verifier: {verdict[:1000]}")
