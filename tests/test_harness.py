@@ -1071,6 +1071,38 @@ def test_verify_deliverables_required_contents_no_checklist():
   assert "PASS: out/report.md" in result
 
 
+def test_estimate_complexity_simple_task():
+  """A short, simple instruction should get a low complexity score."""
+  complexity, debug = serve._estimate_complexity("Read the file and tell me the answer.")
+  assert complexity < 0.3, f"Simple task should have low complexity, got {complexity}"
+  assert debug["length"] > 0
+
+
+def test_estimate_complexity_complex_task():
+  """A long, structured instruction with multiple deliverables should score high."""
+  instruction = """Analyze the structural and civil engineering project.
+  Produce the following deliverables:
+  1. A structural calculation report in PDF format (report.pdf)
+  2. A spreadsheet with load calculations (calc.xlsx)
+  3. A drawing package in DXF format (drawing.dxf)
+  4. A foundation design memo (foundation.docx)
+  The beam, concrete, steel, and soil conditions must be considered.
+  IncludeHVAC and electrical cable specifications as well."""
+  complexity, debug = serve._estimate_complexity(instruction)
+  assert complexity > 0.5, f"Complex task should have high complexity, got {complexity}"
+  assert len(debug["extensions"]) >= 3, f"Should detect multiple extensions, got {debug['extensions']}"
+  assert debug["list_items"] >= 3, f"Should detect list items, got {debug['list_items']}"
+  assert debug["discipline_count"] >= 3, f"Should detect disciplines, got {debug['discipline_count']}"
+
+
+def test_estimate_complexity_generic_words_low_weight():
+  """Generic words like 'file' and 'document' should contribute little."""
+  with_generic = serve._estimate_complexity("Please process this file and document.")[0]
+  with_specific = serve._estimate_complexity("Produce a structural calculation report and drawing.")[0]
+  assert with_specific > with_generic, \
+      f"Specific terms should score higher: specific={with_specific}, generic={with_generic}"
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":

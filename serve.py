@@ -2370,6 +2370,69 @@ except Exception as e:
       return f"Error: {type(exc).__name__}: {exc}"
 
 
+def _estimate_complexity(instruction: str) -> tuple[float, dict]:
+  """Estimates task complexity from the instruction text.
+
+  Uses weighted keyword analysis: specific engineering deliverable terms
+  count more than generic words. Also detects structured deliverable
+  lists and multiple file-format mentions.
+
+  Returns (complexity_score_0_to_1, debug_info_dict).
+  """
+  instruction_lower = instruction.lower()
+  instruction_len = len(instruction)
+
+  # Weighted deliverable keywords: (keyword, weight)
+  # Specific terms weight higher; generic words like "file"/"document" weight low.
+  deliverable_keywords = [
+      ("deliverable", 3.0), ("report", 2.0), ("memo", 2.0),
+      ("spreadsheet", 2.5), ("workbook", 2.5), ("drawing", 2.5),
+      ("calculation", 2.0), ("specification", 2.0), ("package", 1.5),
+      ("model", 1.0), ("document", 0.5), ("file", 0.3),
+  ]
+  deliverable_score = 0.0
+  for kw, weight in deliverable_keywords:
+    count = instruction_lower.count(kw)
+    if count > 0:
+      # First occurrence gets full weight, subsequent ones get diminishing returns
+      deliverable_score += weight * 1.0 + weight * 0.3 * min(count - 1, 2)
+
+  # Count distinct file extensions mentioned (strong signal of multiple deliverables)
+  extensions = set(re.findall(r"\.(pdf|docx|xlsx|csv|dxf|ifc|dwg|png|jpg|md|txt)\b", instruction_lower))
+  extension_score = len(extensions) * 1.5
+
+  # Detect structured lists (numbered items or bullet points suggest multiple deliverables)
+  list_items = len(re.findall(r"^\s*(?:\d+[.)]|[-*•])\s+", instruction, re.MULTILINE))
+  list_score = min(list_items, 5) * 0.8
+
+  # Count disciplines mentioned (specific engineering terms)
+  discipline_keywords = [
+      "structural", "civil", "electrical", "mechanical",
+      "beam", "foundation", "cable", "hvac", "pipe", "duct",
+      "concrete", "steel", "soil", "hydraulic", "thermal",
+  ]
+  discipline_count = sum(1 for kw in discipline_keywords if kw in instruction_lower)
+  discipline_score = min(discipline_count, 4) * 1.2
+
+  # Complexity score: 0-1 scale
+  length_score = min(instruction_len / 3000, 1.0) * 0.2
+  complexity = min(1.0,
+      length_score
+      + min(deliverable_score / 10.0, 1.0) * 0.4
+      + min(extension_score / 6.0, 1.0) * 0.2
+      + min(list_score / 4.0, 1.0) * 0.1
+      + min(discipline_score / 5.0, 1.0) * 0.1
+  )
+  debug = {
+      "length": instruction_len,
+      "deliverable_score": round(deliverable_score, 2),
+      "extensions": sorted(extensions),
+      "list_items": list_items,
+      "discipline_count": discipline_count,
+  }
+  return complexity, debug
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Executes the planner, worker, and verifier loop for the session.
 
@@ -2380,32 +2443,17 @@ async def solve(session: taskbridge.Session) -> str:
   """
   total = session.time_left()
 
-  # Adaptive time budgeting based on task complexity
-  # Analyze the task instruction to estimate complexity
+  # Adaptive time budgeting based on task complexity.
   instruction = session.instruction
-  instruction_len = len(instruction)
-  
-  # Count potential deliverables mentioned in the instruction
-  deliverable_keywords = ["deliverable", "report", "memo", "spreadsheet", "drawing", 
-                          "model", "calculation", "specification", "package", 
-                          "workbook", "document", "file"]
-  deliverable_count = sum(1 for kw in deliverable_keywords if kw in instruction.lower())
-  
-  # Count disciplines mentioned
-  discipline_keywords = ["structural", "civil", "electrical", "mechanical",
-                          "beam", "foundation", "cable", "hvac", "pipe", "duct"]
-  discipline_count = sum(1 for kw in discipline_keywords if kw in instruction.lower())
-  
-  # Complexity score: 0-1 scale
-  complexity = min(1.0, (instruction_len / 2000) * 0.3 + deliverable_count * 0.2 + discipline_count * 0.15)
-  
+  complexity, debug = _estimate_complexity(instruction)
+
   # Adaptive shares based on complexity:
   # - Simple tasks: less planning (5%), more working time, standard check (20%)
   # - Complex tasks: more planning (15%), more verification (35%)
   plan_share = 0.05 + complexity * 0.10  # 5% to 15%
   check_share = 0.20 + complexity * 0.15  # 20% to 35%
   
-  await session.log(f"Task complexity: {complexity:.2f}, plan_share={plan_share:.2f}, check_share={check_share:.2f}")
+  await session.log(f"Task complexity: {complexity:.2f} {debug}, plan_share={plan_share:.2f}, check_share={check_share:.2f}")
   
   def until(share):
     """Computes remaining seconds when share of total time is left."""
