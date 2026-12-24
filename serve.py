@@ -1,4 +1,12 @@
-"""Tool-calling harness for PLE engineering tasks.
+"""Plan-verify harness for PLE engineering tasks.
+
+Architecture:
+1. PLANNER (read-only): Inspects files, writes a plan with deliverables,
+   paths, formats, and verification methods.
+2. WORKER (all tools): Executes the plan, creates deliverables.
+3. VERIFIER (read-only): Checks deliverables against the task, returns
+   PASS or lists specific gaps.
+4. FIX ROUNDS: Worker fixes gaps (up to MAX_FIX_ROUNDS).
 
 Features:
 - Streaming model calls with deadline-aware cutoff
@@ -8,7 +16,7 @@ Features:
 - Context compaction via model-based summarization
 - Context window learning from API errors
 - Binary file detection in read_file
-- Improved system prompt with engineering workflow guidance
+- Time-budgeted phases (plan 10%, check 25% reserved)
 """
 
 from __future__ import annotations
@@ -30,7 +38,7 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 WRAP_UP_SEC = 240
 WRAP_UP = {
     "role": "user",
-    "content": "Time is almost up. Stop and reply with your summary.",
+    "content": "Time is up for this step. Stop and reply with your answer.",
 }
 RESULT_CHARS = 20_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
@@ -39,7 +47,6 @@ CONTEXT_FULL = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
-# Patterns to extract context window and prompt size from error messages
 WINDOW_RE = re.compile(
     r"maximum context length (?:is |of )?(\d+)"
     r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
@@ -61,13 +68,22 @@ KEEP_RECENT_RESULTS = 8
 SUMMARY_KEEP_TURNS = 6
 MIN_OUTPUT = 1024
 CONTEXT_MARGIN = 1024
-# MCP tools: expose directly if catalog is small enough
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 
+# Plan-verify time shares
+PLAN_SHARE = 0.1
+CHECK_SHARE = 0.25
+MIN_STEP_SEC = 120
+MAX_FIX_ROUNDS = 2
+
 client = openai.AsyncOpenAI(max_retries=0, timeout=900)
 
-SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method to use, and how to check it."""
+
+WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools act inside it: bash (it starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+
+A plan for the task follows the task; use it, and correct it where the files show it is wrong.
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
@@ -79,6 +95,8 @@ How to work:
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) and the key results. That answer is graded together with your files."""
+
+VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed. Do not create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix."""
 
 MCP_DIRECT = """
 
@@ -147,24 +165,25 @@ BASE_TOOLS = [
     ),
 ]
 
-MCP_TOOLS = [
-    tool(
-        "mcp_find",
-        "Show the description and parameters of the task's own tools that match a query.",
-        ["query"],
-        query={
-            "type": "string",
-            "description": "A tool name, or words describing what you need.",
-        },
-    ),
-    tool(
-        "mcp_call",
-        "Run one of the task's own tools.",
-        ["tool", "arguments"],
-        tool={"type": "string", "description": "The tool's name as listed."},
-        arguments={"type": "object"},
-    ),
-]
+READ_ONLY_TOOLS = BASE_TOOLS[:2]  # bash + read_file
+
+MCP_FIND_TOOL = tool(
+    "mcp_find",
+    "Show the description and parameters of the task's own tools that match a query.",
+    ["query"],
+    query={
+        "type": "string",
+        "description": "A tool name, or words describing what you need.",
+    },
+)
+
+MCP_CALL_TOOL = tool(
+    "mcp_call",
+    "Run one of the task's own tools.",
+    ["tool", "arguments"],
+    tool={"type": "string", "description": "The tool's name as listed."},
+    arguments={"type": "object"},
+)
 
 
 def clip(text, limit=RESULT_CHARS):
@@ -264,39 +283,235 @@ class Reply:
     return {k: v for k, v in msg.items() if v is not None}
 
 
-class MCPTool:
-  """A discovered MCP tool from a task server."""
+class RoleAgent:
+  """A single agent role (planner, worker, or verifier) with its own tools."""
 
-  def __init__(self, server_name, server_url, name, description, schema):
-    self.server_name = server_name
-    self.server_url = server_url
-    self.name = name
-    self.description = description or name
-    self.schema = schema or {"type": "object", "properties": {}}
-    self.full_name = f"{server_name}__{name}"
+  def __init__(self, session, shared, role_tools, system_template, read_only=False):
+    self.session = session
+    self.shared = shared  # Shared state: MCP tools, context, etc.
+    self.tools = list(role_tools)
+    self.messages = []
+    self.read_only = read_only
+    self.system_template = system_template
+    self.prompt_tokens = 0
+
+  async def setup(self, mcp_section, extra_user=""):
+    """Initializes the conversation for this role."""
+    left = self.session.time_left()
+    self.messages = [
+        {
+            "role": "system",
+            "content": self.system_template.format(
+                workdir=self.session.workdir,
+                mcp=mcp_section,
+                minutes=int(left / 60) if left else "unlimited",
+            ),
+        },
+        {"role": "user", "content": self.session.instruction + extra_user},
+    ]
+
+  async def stream_completion(self, messages, tool_choice="auto", reserve=None) -> Reply:
+    """Streams a model completion and accumulates the response."""
+    reserve = WRAP_UP_SEC if reserve is None else reserve
+    left = self.session.time_left()
+    reply = Reply()
+
+    async def read():
+      stream = await client.chat.completions.create(
+          model=MODEL,
+          messages=marked(messages),
+          tools=self.tools if tool_choice == "auto" else None,
+          tool_choice=tool_choice,
+          stream=True,
+          stream_options={"include_usage": True},
+          reasoning_effort=EFFORT,
+          max_completion_tokens=MAX_OUTPUT_TOKENS,
+      )
+      async for chunk in stream:
+        reply.usage = chunk.usage or reply.usage
+        if not chunk.choices:
+          continue
+        delta = chunk.choices[0].delta
+        reply.finish = chunk.choices[0].finish_reason or reply.finish
+        reply.text += delta.content or ""
+        for part in delta.tool_calls or []:
+          reply.add_call(part)
+
+    try:
+      await asyncio.wait_for(read(), None if left is None else left - reserve)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+      raise
+    if reply.usage:
+      details = getattr(reply.usage, "prompt_tokens_details", None)
+      await self.session.usage(
+          MODEL,
+          reply.usage.prompt_tokens,
+          reply.usage.completion_tokens,
+          getattr(details, "cached_tokens", 0) or 0,
+      )
+      self.prompt_tokens = reply.usage.prompt_tokens or 0
+    else:
+      self.prompt_tokens = self.estimate_prompt_tokens()
+    return reply
+
+  def estimate_prompt_tokens(self) -> int:
+    """Estimates prompt token count at four JSON characters per token."""
+    return sum(len(json.dumps(m)) for m in self.messages) // 4
+
+  async def run_tool(self, name: str, args: dict) -> str:
+    """Dispatches a tool call. Delegates to shared for MCP tools."""
+    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    try:
+      if name == "mcp_call":
+        name = str(args.get("tool", ""))
+        args = args.get("arguments") or {}
+        if isinstance(args, str):
+          args = json.loads(args)
+      if name == "mcp_find":
+        return self.shared.find_mcp(str(args.get("query", "")))
+      handler = {
+          "bash": self.shared.bash,
+          "read_file": self.shared.read_file,
+          "write_file": self.shared.write_file,
+          "edit_file": self.shared.edit_file,
+      }.get(name)
+      if handler:
+        if self.read_only and name in ("write_file", "edit_file"):
+          return f"error: {name} is not allowed in this role"
+        return clip(await handler(**args))
+      if name in self.shared.mcp_tools:
+        return clip(await self.shared.call_mcp(name, args))
+      return f"error: there is no tool named {name}"
+    except taskbridge.TaskError as exc:
+      return f"error: {exc}"
+    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+
+  async def recover(self, exc, waits, until) -> bool:
+    """Handles a failed model call. Returns True if should retry."""
+    status = getattr(exc, "status_code", None)
+    error_str = str(exc)
+    if status == 400 and CONTEXT_FULL.search(error_str):
+      return await self.shared.compact(force=True)
+    wait = next(waits, None)
+    if wait is None or not (status is None or status in (408, 409, 429) or status >= 500):
+      return False
+    left = self.session.time_left()
+    if left is not None and left > until:
+      wait = min(wait, left - until)
+    await self.session.log(f"model call failed ({error_str[:200]}); again in {wait:.0f} s")
+    await asyncio.sleep(wait)
+    return True
+
+  async def run(self, until, final=False) -> str:
+    """Runs the tool-calling loop for this role until completion.
+
+    Args:
+      until: Remaining seconds threshold at which this step wraps up
+      final: Whether to update session.final_message
+
+    Returns:
+      The final text response
+    """
+    nudges, head, waits = 0, "", iter(RETRY_WAITS)
+    while True:
+      left = self.session.time_left()
+      wrap_up = left is not None and left < until
+      if wrap_up and self.messages[-1:] != [WRAP_UP]:
+        self.messages.append(dict(WRAP_UP))
+      try:
+        if left is None:
+          timeout = None
+        elif wrap_up:
+          timeout = min(WRAP_UP_SEC, left)
+        else:
+          timeout = left - until
+        reply = await asyncio.wait_for(
+            self._stream_with_timeout(timeout),
+            timeout,
+        )
+      except asyncio.TimeoutError:
+        if wrap_up:
+          return head
+        continue
+      except openai.APIError as exc:
+        if await self.recover(exc, waits, until):
+          continue
+        raise
+      waits = iter(RETRY_WAITS)
+      if reply.finish is None:
+        continue
+      arguments = []
+      for call in reply.calls.values():
+        try:
+          args = json.loads(call["arguments"] or "{}")
+          if not isinstance(args, dict):
+            raise TypeError("not a JSON object")
+          call["arguments"] = json.dumps(args, allow_nan=False)
+          arguments.append(args)
+        except (TypeError, ValueError) as exc:
+          call["arguments"] = "{}"
+          arguments.append(f"error: the arguments are not a JSON object ({exc}); send the call again")
+      if reply.text or reply.calls:
+        self.messages.append(reply.message())
+      text = head + reply.text
+      if final and text:
+        self.session.final_message = text
+      if wrap_up or not reply.calls:
+        if reply.calls:
+          # Calls made at wrap-up are not run
+          pass
+        if wrap_up or (reply.text and reply.finish != "length") or nudges == MAX_NUDGES:
+          return text
+        nudges, head = nudges + 1, text
+        if reply.text:
+          pass  # Already appended via reply.message()
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Your reply was cut off; continue where it stopped."
+                if reply.finish == "length"
+                else "Continue, and finish with your answer."
+            ),
+        })
+        continue
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        await self.session.log(
+            f"{call['name']} {call['arguments'][:200]}"
+        )
+        result = (
+            await self.run_tool(call["name"], args)
+            if isinstance(args, dict)
+            else args
+        )
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"] or f"call_{len(self.messages)}", "content": result}
+        )
+      if left is not None:
+        self.messages[-1]["content"] += f"\n[{int((self.session.time_left() - until) // 60)} minutes left for this step]"
+
+  async def _stream_with_timeout(self, timeout):
+    """Wrapper for stream_completion with timeout handling."""
+    return await self.stream_completion(
+        self.messages,
+        tool_choice="none" if timeout is not None and timeout <= WRAP_UP_SEC else "auto",
+        reserve=WRAP_UP_SEC if timeout is None else max(0, timeout - WRAP_UP_SEC),
+    )
 
 
-class Agent:
-  """Manages the conversation, tool execution, MCP, and context compaction."""
+class SharedState:
+  """Shared state across all roles: MCP tools, file operations, context."""
 
   def __init__(self, session):
     self.session = session
-    self.tools = list(BASE_TOOLS)
-    self.messages = []
     self.mcp_tools: dict[str, tuple[taskbridge.MCPClient, dict]] = {}
     self.mcp_servers: dict[str, taskbridge.MCPClient] = {}
-    self.prompt_tokens = 0
     self.context_window = None
-    self.output_ceiling = MAX_OUTPUT_TOKENS
-    self.max_output = MAX_OUTPUT_TOKENS
-    self.finish_margin = WRAP_UP_SEC
+    self.prompt_tokens = 0
 
   async def connect_mcp(self) -> str:
-    """Connects to MCP servers. Exposes tools directly if catalog is small.
-
-    Returns:
-      The system-prompt section describing available MCP tools.
-    """
+    """Connects to MCP servers. Returns system-prompt section."""
     for spec in self.session.mcp_servers:
       client = taskbridge.MCPClient(self.session, spec["url"])
       try:
@@ -312,43 +527,19 @@ class Agent:
       await self.session.log(f"MCP server {spec['name']}: {len(tools)} tools")
     if not self.mcp_tools:
       return ""
-    # Try direct exposure for small catalogs
-    functions = [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": (t.get("description") or t["name"])[:1024],
-                "parameters": {
-                    k: v for k, v in (t.get("inputSchema") or {}).items()
-                    if k != "$schema"
-                } or {"type": "object", "properties": {}},
-            },
-        }
-        for name, (_, t) in self.mcp_tools.items()
-    ]
-    if (
-        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
-        and len(self.tools) + len(functions) <= MAX_TOOLS
-    ):
-      self.tools += functions
-      return MCP_DIRECT
-    # Large catalog: use mcp_find/mcp_call
-    self.tools += MCP_TOOLS
-    servers: dict[str, list[str]] = {}
+    servers: dict[str, list[str]] = []
     for name, (client, t) in self.mcp_tools.items():
-      server_name = next(
-          s for s, c in self.mcp_servers.items() if c is client
-      )
-      servers.setdefault(server_name, []).append(name)
+      server_name = next(s for s, c in self.mcp_servers.items() if c is client)
+      servers.append((server_name, name))
+    by_server: dict[str, list[str]] = {}
+    for s, n in servers:
+      by_server.setdefault(s, []).append(n)
     return MCP_CATALOG.format(
-        catalog="\n".join(
-            f"{s}: {', '.join(names)}" for s, names in servers.items()
-        )
+        catalog="\n".join(f"{s}: {', '.join(names)}" for s, names in by_server.items())
     )
 
   def find_mcp(self, query: str) -> str:
-    """Finds MCP tools matching query and formats their schemas."""
+    """Finds MCP tools matching query."""
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
 
     def score(item):
@@ -384,7 +575,7 @@ class Agent:
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
     if left is not None:
-      cap = min(cap, max(1, int(left - self.finish_margin)))
+      cap = min(cap, max(1, int(left - WRAP_UP_SEC)))
     timeout = max(1, min(int(timeout_sec), cap))
     result = await self.session.exec(command, timeout)
     note = " (timed out)" if result.get("timed_out") else ""
@@ -439,307 +630,77 @@ class Agent:
     text = "\n".join(parts) or "(no content)"
     return f"error: {text}" if result.get("isError") else text
 
-  async def run_tool(self, name: str, args: dict) -> str:
-    """Dispatches a tool call by name and returns its clipped text output."""
-    await self.session.log(f"{name} {json.dumps(args)[:400]}")
-    try:
-      if name == "mcp_call":
-        name = str(args.get("tool", ""))
-        args = args.get("arguments") or {}
-        if isinstance(args, str):
-          args = json.loads(args)
-      if name == "mcp_find":
-        return self.find_mcp(str(args.get("query", "")))
-      handler = {
-          "bash": self.bash,
-          "read_file": self.read_file,
-          "write_file": self.write_file,
-          "edit_file": self.edit_file,
-      }.get(name)
-      if handler:
-        return clip(await handler(**args))
-      if name in self.mcp_tools:
-        return clip(await self.call_mcp(name, args))
-      return f"error: there is no tool named {name}"
-    except taskbridge.TaskError as exc:
-      return f"error: {exc}"
-    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
-      return f"error: {type(exc).__name__}: {exc}"
-
-  def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token."""
-    return sum(len(json.dumps(m)) for m in self.messages) // 4
-
-  def learn_context(self, error: str) -> bool:
-    """Extracts context window and prompt token counts from error message."""
-    window, prompt = WINDOW_RE.search(error), PROMPT_RE.search(error)
-    if window:
-      self.context_window = int(next(g for g in window.groups() if g))
-    if prompt:
-      self.prompt_tokens = int(next(g for g in prompt.groups() if g))
-    return bool(prompt and self.context_window)
-
-  def room(self):
-    """Returns remaining output token capacity in the known context window."""
-    if not self.context_window:
-      return None
-    return self.context_window - self.prompt_tokens - CONTEXT_MARGIN
-
-  def output_limit(self) -> int:
-    """Computes max output tokens to request, clamped to known room."""
-    room = self.room()
-    if room is None:
-      return self.output_ceiling
-    return max(MIN_OUTPUT, min(self.output_ceiling, room))
-
-  def compact_at(self) -> int:
-    """Returns the prompt token threshold at which to trigger compaction."""
-    if not self.context_window:
-      return COMPACT_AT_TOKENS
-    room = min(self.output_ceiling, self.context_window // 2)
-    return max(
-        self.context_window // 4,
-        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
-    )
-
-  def unread(self) -> list[dict]:
-    """Returns tool result messages appended after the last assistant turn."""
-    last = max(
-        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
-        default=0,
-    )
-    return [m for m in self.messages[last:] if m["role"] == "tool"]
-
   async def compact(self, force: bool = False) -> bool:
-    """Compacts conversation history via truncation and summarization."""
-    unread = {id(m) for m in self.unread()}
-    results = [(n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"]
-    cuts = []
-    size = max(self.estimate_prompt_tokens(), self.prompt_tokens if force else 0)
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and self.context_window and size <= self.compact_at():
-        break
-      if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
-        m["content"] = (
-            m["content"][:400]
-            + "\n[... removed to save context; run the tool again if needed ...]"
-        )
-        cuts.append(n)
-    if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
-      self.prompt_tokens = self.estimate_prompt_tokens()
-      if not force or not self.context_window or self.prompt_tokens <= self.compact_at():
-        return True
-    cut = len(self.messages) - SUMMARY_KEEP_TURNS
-    while cut > 3 and self.messages[cut]["role"] == "tool":
-      cut -= 1
-    if cut < 10:
-      return bool(cuts)
-    try:
-      notes = await self.stream_completion(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
-          tool_choice="none",
-      )
-    except Exception as exc:
-      await self.session.log(f"context: notes failed ({str(exc)[:200]})")
-      return bool(cuts)
-    text = notes.text.strip()
-    if not text:
-      await self.session.log("context: the notes came back empty, so the turns are kept")
-      return bool(cuts)
-    self.messages = (
-        self.messages[:2]
-        + [{
-            "role": "user",
-            "content": "Your notes on the work so far (earlier turns were removed to save context):\n" + text,
-        }]
-        + self.messages[cut:]
-    )
-    await self.session.log(f"context: replaced {cut - 2} messages with notes")
-    self.prompt_tokens = self.estimate_prompt_tokens()
-    return True
-
-  async def stream_completion(self, messages, tool_choice="auto", reserve=None) -> Reply:
-    """Streams a model completion and accumulates the response.
-
-    Args:
-      messages: Conversation messages
-      tool_choice: 'auto' or 'none'
-      reserve: Seconds before deadline to cut off (default: finish_margin)
-
-    Returns:
-      Accumulated Reply object
-    """
-    reserve = self.finish_margin if reserve is None else reserve
-    left = self.session.time_left()
-    self.max_output = self.output_limit()
-    reply = Reply()
-
-    async def read():
-      stream = await client.chat.completions.create(
-          model=MODEL,
-          messages=marked(messages),
-          tools=self.tools if tool_choice == "auto" else None,
-          tool_choice=tool_choice,
-          stream=True,
-          stream_options={"include_usage": True},
-          reasoning_effort=EFFORT,
-          max_completion_tokens=self.max_output,
-      )
-      async for chunk in stream:
-        reply.usage = chunk.usage or reply.usage
-        if not chunk.choices:
-          continue
-        delta = chunk.choices[0].delta
-        reply.finish = chunk.choices[0].finish_reason or reply.finish
-        reply.text += delta.content or ""
-        for part in delta.tool_calls or []:
-          reply.add_call(part)
-
-    try:
-      await asyncio.wait_for(read(), None if left is None else left - reserve)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-      raise
-    if reply.usage:
-      details = getattr(reply.usage, "prompt_tokens_details", None)
-      await self.session.usage(
-          MODEL,
-          reply.usage.prompt_tokens,
-          reply.usage.completion_tokens,
-          getattr(details, "cached_tokens", 0) or 0,
-      )
-      self.prompt_tokens = reply.usage.prompt_tokens or 0
-    else:
-      self.prompt_tokens = self.estimate_prompt_tokens()
-    return reply
-
-  async def recover(self, exc, waits) -> bool:
-    """Handles a failed model call. Returns True if should retry."""
-    status = getattr(exc, "status_code", None)
-    error_str = str(exc)
-    if status == 400 and CONTEXT_FULL.search(error_str):
-      self.learn_context(error_str)
-      return await self.compact(force=True)
-    wait = next(waits, None)
-    if wait is None or not (status is None or status in (408, 409, 429) or status >= 500):
-      return False
-    left = self.session.time_left()
-    if left is not None and left > self.finish_margin:
-      wait = min(wait, left - self.finish_margin)
-    await self.session.log(f"model call failed ({error_str[:200]}); again in {wait:.0f} s")
-    await asyncio.sleep(wait)
-    return True
-
-  async def finish(self, why: str) -> str:
-    """Prompts the model for a final summary without tools when time is up."""
-    self.messages.append({
-        "role": "user",
-        "content": f"{why} Stop working now and answer with your final summary: what you delivered, where, and the key results.",
-    })
-    left = self.session.time_left()
-    reserve = 0 if left is None else left - max(5, left // 6)
-    try:
-      reply = await self.stream_completion(
-          self.messages, tool_choice="none", reserve=reserve
-      )
-      return reply.text or self.session.final_message
-    except Exception:
-      return self.session.final_message
-
-  async def run(self) -> str:
-    """Runs the agent tool-calling loop until the task is complete."""
-    mcp_section = await self.connect_mcp()
-    left = self.session.time_left()
-    self.finish_margin = (
-        WRAP_UP_SEC if left is None else min(WRAP_UP_SEC, max(left, 0) / 4)
-    )
-    self.messages = [
-        {
-            "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp_section,
-                minutes=int(left / 60) if left else "unlimited",
-            ),
-        },
-        {"role": "user", "content": self.session.instruction},
-    ]
-    nudges, head, waits = 0, "", iter(RETRY_WAITS)
-    while True:
-      left = self.session.time_left()
-      if left is not None and left < self.finish_margin:
-        return await self.finish("Time is almost up.")
-      try:
-        reply = await self.stream_completion(
-            self.messages,
-            tool_choice="none" if (left is not None and left < self.finish_margin) else "auto",
-            reserve=self.finish_margin,
-        )
-      except (asyncio.TimeoutError, asyncio.CancelledError):
-        return await self.finish("Time is almost up, and the model is not answering.")
-      except openai.APIError as exc:
-        if await self.recover(exc, waits):
-          continue
-        raise
-      waits = iter(RETRY_WAITS)
-      if reply.finish is None:
-        # Stream ended without finish reason - retry
-        continue
-      arguments = []
-      for call in reply.calls.values():
-        try:
-          args = json.loads(call["arguments"] or "{}")
-          if not isinstance(args, dict):
-            raise TypeError("not a JSON object")
-          call["arguments"] = json.dumps(args, allow_nan=False)
-          arguments.append(args)
-        except (TypeError, ValueError) as exc:
-          call["arguments"] = "{}"
-          arguments.append(f"error: the arguments are not a JSON object ({exc}); send the call again")
-      if reply.text or reply.calls:
-        self.messages.append(reply.message())
-      text = head + reply.text
-      if text:
-        self.session.final_message = text
-      if not reply.calls:
-        if reply.text and reply.finish == "length":
-          nudges, head = 0, head + reply.text
-          self.messages.append({
-              "role": "user",
-              "content": f"Your reply was cut off at the {self.max_output}-token output limit. Continue where it stopped, and put long content in files with write_file rather than in a reply.",
-          })
-          continue
-        if reply.text or nudges >= 2:
-          return text or self.session.final_message
-        nudges += 1
-        self.messages.append({
-            "role": "user",
-            "content": "Continue the task; when it is done, answer with your summary of the deliverables.",
-        })
-        continue
-      nudges, head = 0, ""
-      for call, args in zip(reply.calls.values(), arguments):
-        result = (
-            await self.run_tool(call["name"], args)
-            if isinstance(args, dict)
-            else args
-        )
-        if reply.finish == "length" and isinstance(args, str):
-          result += f" Your reply hit the {self.max_output}-token output limit; write large files in parts."
-        self.messages.append(
-            {"role": "tool", "tool_call_id": call["id"] or f"call_{len(self.messages)}", "content": result}
-        )
-      left = self.session.time_left()
-      if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
-      if self.prompt_tokens > self.compact_at():
-        await self.compact()
+    """Compacts conversation history. No-op for shared state (roles manage their own)."""
+    return False
 
 
 async def solve(session: taskbridge.Session) -> str:
-  """Runs the Agent on session and returns the final answer."""
-  return await Agent(session).run()
+  """Executes the planner, worker, and verifier loop for the session.
+
+  Time budget:
+  - Planner: uses first 10% of task time
+  - Worker: wraps up when 25% of time remains
+  - Verifier + fix rounds: use the remaining 25%
+  """
+  total = session.time_left()
+
+  def until(share):
+    """Computes remaining seconds when share of total time is left."""
+    return 0 if total is None else total * share
+
+  def time_for(wrap_up):
+    """Checks whether at least MIN_STEP_SEC remains before wrap_up."""
+    left = session.time_left()
+    return left is None or left - wrap_up >= MIN_STEP_SEC
+
+  shared = SharedState(session)
+  mcp_section = await shared.connect_mcp()
+
+  # Build tool lists for each role
+  planner_tools = list(READ_ONLY_TOOLS)
+  worker_tools = list(BASE_TOOLS)
+  verifier_tools = list(READ_ONLY_TOOLS)
+
+  # Add MCP tools
+  if shared.mcp_tools:
+    # For now, always use mcp_find/mcp_call pattern for all roles
+    # Direct exposure could be added later
+    planner_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
+    worker_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
+    verifier_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
+
+  # Phase 1: Planner (read-only)
+  planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True)
+  await planner.setup(mcp_section)
+  plan = await planner.run(until(1 - PLAN_SHARE))
+  await session.log(f"plan: {plan[:1000]}")
+
+  # Phase 2: Worker (all tools)
+  worker = RoleAgent(session, shared, worker_tools, WORKER)
+  await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}")
+  summary = await worker.run(until(CHECK_SHARE), final=True)
+
+  # Phase 3: Verifier + fix rounds
+  for _ in range(MAX_FIX_ROUNDS):
+    if not time_for(until(CHECK_SHARE / 2)):
+      break
+    verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True)
+    review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## The engineer's summary\n{summary}"
+    await verifier.setup(mcp_section, extra_user="\n\n" + review)
+    verdict = await verifier.run(until(CHECK_SHARE / 2))
+    await session.log(f"verifier: {verdict[:1000]}")
+    # PASS alone (any case, with optional Markdown/formatting) or empty = no gaps
+    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(WRAP_UP_SEC):
+      break
+    # Send gaps back to worker
+    worker.messages.append({
+        "role": "user",
+        "content": f"A reviewer checked your files and found these gaps:\n{verdict}\n\nFix them, then reply with your updated summary.",
+    })
+    summary = await worker.run(WRAP_UP_SEC, final=True) or summary
+
+  return summary or session.final_message
 
 
 if __name__ == "__main__":
