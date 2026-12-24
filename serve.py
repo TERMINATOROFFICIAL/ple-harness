@@ -268,7 +268,7 @@ DOC_TOOLS = [
     ),
     tool(
         "facts_ledger",
-        "Record or retrieve engineering facts. Use 'add' to record a fact, 'get' to retrieve all facts, 'clear' to clear the ledger. Facts are preserved across context compaction.",
+        "Record or retrieve engineering facts with provenance. Use 'add' to record a fact, 'get' to retrieve all facts, 'clear' to clear the ledger. Facts include source file, page, confidence, and status. Preserved across context compaction.",
         ["action"],
         action={
             "type": "string",
@@ -281,6 +281,22 @@ DOC_TOOLS = [
         fact={
             "type": "string",
             "description": "The fact to record (required for 'add', e.g., 'beam depth = 450mm')",
+        },
+        source_file={
+            "type": "string",
+            "description": "Source file path (optional, for provenance)",
+        },
+        page={
+            "type": "string",
+            "description": "Page/sheet number (optional, for provenance)",
+        },
+        confidence={
+            "type": "string",
+            "description": "Confidence: 'high', 'medium', 'low' (default 'medium')",
+        },
+        fact_type={
+            "type": "string",
+            "description": "Type: 'input', 'assumption', 'derived' (default 'input')",
         },
     ),
     tool(
@@ -586,13 +602,16 @@ class RoleAgent:
       facts_text = ""
       if self.shared.facts_ledger:
         facts_text = "\n\n=== RECORDED ENGINEERING FACTS (preserve these exactly) ===\n"
-        by_cat: dict[str, list[str]] = {}
+        by_cat: dict[str, list[dict]] = {}
         for f in self.shared.facts_ledger:
-          by_cat.setdefault(f["category"], []).append(f["fact"])
+          by_cat.setdefault(f["category"], []).append(f)
         for cat, facts in by_cat.items():
           facts_text += f"\n[{cat.upper()}]\n"
-          for fact in facts:
-            facts_text += f"  - {fact}\n"
+          for f in facts:
+            prov = ""
+            if f.get("source_file"):
+              prov = f" [src: {f['source_file']}" + (f", p.{f['page']}" if f.get("page") else "") + "]"
+            facts_text += f"  - {f['fact']}{prov}\n"
       summary_input = self.messages[:cut] + [{
           "role": "user",
           "content": SUMMARY_PROMPT + facts_text,
@@ -865,13 +884,21 @@ class SharedState:
     self.prompt_tokens = 0
     self.facts_ledger: list[dict] = []  # Structured engineering facts
 
-  async def facts_ledger_tool(self, action: str, category: str = "", fact: str = "") -> str:
-    """Records or retrieves engineering facts.
+  async def facts_ledger_tool(
+      self, action: str, category: str = "", fact: str = "",
+      source_file: str = "", page: str = "", confidence: str = "medium",
+      fact_type: str = "input",
+  ) -> str:
+    """Records or retrieves engineering facts with provenance.
 
     Args:
       action: 'add', 'get', or 'clear'
       category: Fact category (measurement, constraint, assumption, finding, calculation)
       fact: The fact to record
+      source_file: Source file path for provenance
+      page: Page/sheet number for provenance
+      confidence: 'high', 'medium', 'low'
+      fact_type: 'input', 'assumption', 'derived'
 
     Returns:
       Confirmation or the facts list
@@ -879,23 +906,33 @@ class SharedState:
     if action == "add":
       if not category or not fact:
         return "error: category and fact are required for 'add'"
-      self.facts_ledger.append({
+      entry = {
           "category": category,
           "fact": fact,
           "timestamp": len(self.facts_ledger),
-      })
-      return f"Recorded [{category}]: {fact} (total: {len(self.facts_ledger)} facts)"
+          "source_file": source_file or None,
+          "page": page or None,
+          "confidence": confidence,
+          "fact_type": fact_type,
+          "status": "unverified",
+      }
+      self.facts_ledger.append(entry)
+      prov = f" (src: {source_file}" + (f", p.{page}" if page else "") + ")" if source_file else ""
+      return f"Recorded [{category}]: {fact}{prov} (total: {len(self.facts_ledger)} facts)"
     elif action == "get":
       if not self.facts_ledger:
         return "Facts ledger is empty."
       lines = ["=== Engineering Facts Ledger ==="]
-      by_cat: dict[str, list[str]] = {}
+      by_cat: dict[str, list[dict]] = {}
       for f in self.facts_ledger:
-        by_cat.setdefault(f["category"], []).append(f["fact"])
+        by_cat.setdefault(f["category"], []).append(f)
       for cat, facts in by_cat.items():
         lines.append(f"\n[{cat.upper()}]")
-        for fact in facts:
-          lines.append(f"  - {fact}")
+        for f in facts:
+          prov = ""
+          if f.get("source_file"):
+            prov = f" [src: {f['source_file']}" + (f", p.{f['page']}" if f.get("page") else "") + f", {f.get('confidence', 'medium')}, {f.get('fact_type', 'input')}]"
+          lines.append(f"  - {f['fact']}{prov}")
       return "\n".join(lines)
     elif action == "clear":
       count = len(self.facts_ledger)

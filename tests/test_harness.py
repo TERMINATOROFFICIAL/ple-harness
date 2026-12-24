@@ -544,6 +544,23 @@ def test_facts_ledger_clear():
   assert "empty" in result.lower()
 
 
+def test_facts_ledger_provenance():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # Add fact with provenance
+  result = run(shared.facts_ledger_tool(
+      "add", "measurement", "beam depth = 450mm",
+      source_file="project/S-201.dxf", page="S-201", confidence="high", fact_type="input"
+  ))
+  assert "Recorded" in result
+  assert "S-201.dxf" in result
+  # Get facts with provenance
+  result = run(shared.facts_ledger_tool("get"))
+  assert "S-201.dxf" in result
+  assert "p.S-201" in result
+  assert "high" in result
+
+
 def test_deadline_annotation_handles_list_content():
   """Test that deadline annotation doesn't corrupt list-based content."""
   session = MockSession()
