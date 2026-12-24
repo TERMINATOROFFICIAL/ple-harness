@@ -283,6 +283,15 @@ DOC_TOOLS = [
             "description": "The fact to record (required for 'add', e.g., 'beam depth = 450mm')",
         },
     ),
+    tool(
+        "verify_calc",
+        "Evaluate a Python expression in the task container to verify calculations. Use for independent recalculation of engineering values.",
+        ["expression"],
+        expression={
+            "type": "string",
+            "description": "Python expression to evaluate, e.g., '10 * 6**2 / 8'",
+        },
+    ),
 ]
 
 
@@ -497,7 +506,46 @@ class RoleAgent:
     )
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
-  async def compact(self, force: bool = False) -> bool:
+  def _content_size(self, content) -> int:
+    """Returns the size of message content (handles both string and list)."""
+    if isinstance(content, str):
+      return len(content)
+    if isinstance(content, list):
+      # Estimate size of list content (text + image parts)
+      total = 0
+      for part in content:
+        if isinstance(part, dict):
+          if part.get("type") == "text":
+            total += len(part.get("text", ""))
+          elif part.get("type") == "image_url":
+            url = part.get("image_url", {}).get("url", "")
+            total += len(url)  # base64 data length
+      return total
+    return 0
+
+  def _truncate_content(self, content, keep_chars: int = 400) -> str:
+    """Truncates content to keep_chars, handling both string and list."""
+    if isinstance(content, str):
+      if len(content) <= keep_chars:
+        return content
+      return content[:keep_chars] + "\n[... removed to save context; run the tool again if needed ...]"
+    if isinstance(content, list):
+      # For list content (images), replace with a text note
+      return [{"type": "text", "text": f"[Image content removed to save context; {len(content)} parts] Run the tool again if needed."}]
+    return content
+
+  def compact_at(self) -> int:
+    """Returns the prompt token threshold for compaction.
+
+    Adapts based on the learned context window if available.
+    """
+    if self.shared.context_window:
+      # Use 60% of context window as threshold, leaving room for output
+      adaptive = int(self.shared.context_window * 0.6)
+      return min(COMPACT_AT_TOKENS, adaptive)
+    return COMPACT_AT_TOKENS
+
+  async def compact(self, force: bool = False, emergency: bool = False) -> bool:
     """Compacts conversation history via truncation and summarization.
 
     First truncates older read tool outputs. If that is insufficient,
@@ -505,6 +553,7 @@ class RoleAgent:
 
     Args:
       force: Whether compaction was triggered by a context-full error.
+      emergency: If True, also truncate unread tool results (last resort).
 
     Returns:
       True if any tool results were truncated or turns were summarized.
@@ -514,14 +563,15 @@ class RoleAgent:
     cuts = []
     keep_recent = 8
     for n, m in results if force else results[:-keep_recent]:
-      if len(m["content"]) > 600 and id(m) not in unread:
-        m["content"] = (
-            m["content"][:400]
-            + "\n[... removed to save context; run the tool again if needed ...]"
-        )
+      content = m.get("content")
+      size = self._content_size(content)
+      # In emergency mode, also truncate unread results
+      can_truncate = id(m) not in unread or emergency
+      if size > 600 and can_truncate:
+        m["content"] = self._truncate_content(content)
         cuts.append(n)
     if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
+      await self.session.log(f"context: cut {len(cuts)} old tool results" + (" (emergency)" if emergency else ""))
       self.prompt_tokens = self.estimate_prompt_tokens()
       if not force:
         return True
@@ -594,6 +644,7 @@ class RoleAgent:
           "read_image_ocr": self.shared.read_image_ocr,
           "validate_engineering": self.shared.validate_engineering,
           "facts_ledger": self.shared.facts_ledger_tool,
+          "verify_calc": self.shared.verify_calc,
       }.get(name)
       if handler:
         if self.read_only:
@@ -631,7 +682,16 @@ class RoleAgent:
     error_str = str(exc)
     if status == 400 and CONTEXT_FULL.search(error_str):
       self.learn_context(error_str)
-      return await self.compact(force=True)
+      # Track consecutive context-full errors to escalate to emergency mode
+      if not hasattr(self, "_context_full_count"):
+        self._context_full_count = 0
+      self._context_full_count += 1
+      # First failure: normal compaction. Second+: emergency mode (truncate unread too)
+      emergency = self._context_full_count >= 2
+      result = await self.compact(force=True, emergency=emergency)
+      if result:
+        self._context_full_count = 0  # Reset on successful compaction
+      return result
     wait = next(waits, None)
     if wait is None or not (status is None or status in (408, 409, 429) or status >= 500):
       return False
@@ -746,9 +806,15 @@ class RoleAgent:
           result = {"role": "tool", "tool_call_id": call_id, "content": f"error: {result}"}
         self.messages.append(result)
       if left is not None:
-        self.messages[-1]["content"] += f"\n[{int((self.session.time_left() - until) // 60)} minutes left for this step]"
+        # Append time annotation safely - handle both string and list content
+        last_msg = self.messages[-1]
+        annotation = f"\n[{int((self.session.time_left() - until) // 60)} minutes left for this step]"
+        if isinstance(last_msg.get("content"), str):
+          last_msg["content"] += annotation
+        elif isinstance(last_msg.get("content"), list):
+          last_msg["content"].append({"type": "text", "text": annotation})
       # Trigger compaction if prompt is getting large
-      if self.prompt_tokens > COMPACT_AT_TOKENS:
+      if self.prompt_tokens > self.compact_at():
         await self.compact()
 
   async def _stream_with_timeout(self, timeout):
@@ -907,39 +973,42 @@ class SharedState:
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
   async def read_pdf(self, path: str, pages: list[int] | None = None) -> str:
-    """Extracts text from a PDF using python3 in the task container."""
+    """Extracts text from a PDF using python3 in the task container.
+
+    Uses sys.argv to pass the path safely, avoiding Python source injection.
+    """
     full_path = self.path(path)
-    page_arg = ""
-    if pages:
-      page_arg = f", pages={pages}"
+    pages_json = json.dumps(pages) if pages else "null"
     script = (
-        "import sys; "
+        "import sys, json; "
         "from pypdf import PdfReader; "
-        f"r = PdfReader('{full_path}'); "
-        f"pages = {pages if pages else 'None'}; "
+        "path = sys.argv[1]; "
+        "pages = json.loads(sys.argv[2]); "
+        "r = PdfReader(path); "
         "total = len(r.pages); "
         "selected = [p-1 for p in pages if 1 <= p <= total] if pages else list(range(total)); "
         "[print(f'--- Page {i+1} ---\\n' + (r.pages[i].extract_text() or '(no text - scanned image)')) for i in selected]"
     )
-    import shlex
-    cmd = f"python3 -c {shlex.quote(script)}"
+    cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(pages_json)}"
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("exit_code") == 0:
       return result.get("output", "(no output)")
     return f"error: {result.get('output', 'PDF parsing failed')}"
 
   async def read_docx(self, path: str) -> str:
-    """Extracts text from a Word document using python3 in the task container."""
+    """Extracts text from a Word document using python3 in the task container.
+
+    Uses sys.argv to pass the path safely.
+    """
     full_path = self.path(path)
     script = (
         "import sys; "
         "from docx import Document; "
-        f"doc = Document('{full_path}'); "
+        "doc = Document(sys.argv[1]); "
         "[print(p.text) for p in doc.paragraphs if p.text.strip()]; "
         "[print(f'--- Table {i+1} ---') or [print(' | '.join(c.text.strip() for c in row.cells)) for row in t.rows] for i, t in enumerate(doc.tables)]"
     )
-    import shlex
-    cmd = f"python3 -c {shlex.quote(script)}"
+    cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)}"
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("exit_code") == 0:
       return result.get("output", "(empty document)") or "(empty document)"
@@ -948,17 +1017,18 @@ class SharedState:
   async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
     """Extracts data from an Excel spreadsheet using python3 in the task container.
 
-    Shows both formulas and computed values for each cell.
+    Shows both formulas and computed values. Uses sys.argv for safe path passing.
     """
     full_path = self.path(path)
-    sheet_arg = f"'{sheet}'" if sheet else "None"
+    sheet_json = json.dumps(sheet) if sheet else "null"
     script = (
-        "import sys; "
+        "import sys, json; "
         "from openpyxl import load_workbook; "
-        f"path = '{full_path}'; "
+        "path = sys.argv[1]; "
+        "sheet = json.loads(sys.argv[2]); "
         "wb_f = load_workbook(path, data_only=False); "
         "wb_v = load_workbook(path, data_only=True); "
-        f"sheets = [{sheet_arg}] if {sheet_arg} else wb_f.sheetnames; "
+        "sheets = [sheet] if sheet else wb_f.sheetnames; "
         "exec('''"
         "for sn in sheets:\\n"
         "    print(f'=== Sheet: {sn} ===')\\n"
@@ -977,7 +1047,7 @@ class SharedState:
         "'''"
         ")"
     )
-    cmd = f"python3 -c {shlex.quote(script)}"
+    cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(sheet_json)}"
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("exit_code") == 0:
       return result.get("output", "(empty spreadsheet)")
@@ -1000,26 +1070,28 @@ class SharedState:
       file_info = result.get("output", "")
 
       if ".pdf" in full_path.lower() or "PDF" in file_info:
-        # Render PDF page using python3 in task container
+        # Render PDF page using PyMuPDF (fitz) in task container
+        # Uses sys.argv to avoid Python source injection
         script = (
             "import sys, base64; "
-            "from pypdf import PdfReader; "
-            f"r = PdfReader('{full_path}'); "
-            f"page = r.pages[{page - 1}]; "
-            "imgs = page.images; "
-            "print(base64.b64encode(imgs[0].data).decode() if imgs else 'NO_IMAGE')"
+            "import fitz; "
+            "doc = fitz.open(sys.argv[1]); "
+            "page = doc[int(sys.argv[2]) - 1]; "
+            "pix = page.get_pixmap(dpi=150); "
+            "img_bytes = pix.tobytes('png'); "
+            "print(base64.b64encode(img_bytes).decode())"
         )
-        cmd = f"python3 -c {shlex.quote(script)}"
+        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page}"
         result = await self.session.exec(cmd, timeout_sec=60)
         b64 = result.get("output", "").strip()
-        if b64 and b64 != "NO_IMAGE" and result.get("exit_code") == 0:
+        if b64 and result.get("exit_code") == 0:
           return {
               "content": [
-                  {"type": "text", "text": f"Rendered PDF page {page} of {path}:"},
+                  {"type": "text", "text": f"Rendered PDF page {page} of {path} (150 DPI):"},
                   {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
               ]
           }
-        return f"Could not extract image from PDF page {page}. The page may be vector-based. Try read_pdf for text."
+        return f"Could not render PDF page {page}. Error: {result.get('output', 'Unknown')}"
 
       # For image files, read directly
       data = await self.session.read_file(full_path)
@@ -1066,19 +1138,17 @@ class SharedState:
         return "error: tesseract is not installed in the task container. Install with: apt-get install tesseract-ocr"
 
       if ".pdf" in full_path.lower():
-        # Render PDF page to image first, then OCR
+        # Render PDF page to image using PyMuPDF, then OCR
+        # Uses sys.argv to avoid Python source injection
         script = (
             "import sys; "
-            "from pypdf import PdfReader; "
-            "from PIL import Image; "
-            "import io; "
-            f"r = PdfReader('{full_path}'); "
-            f"page = r.pages[{page - 1}]; "
-            "imgs = page.images; "
-            "img = Image.open(io.BytesIO(imgs[0].data)) if imgs else None; "
-            "img.save('/tmp/ocr_page.png') if img else print('NO_IMAGE')"
+            "import fitz; "
+            "doc = fitz.open(sys.argv[1]); "
+            "page = doc[int(sys.argv[2]) - 1]; "
+            "pix = page.get_pixmap(dpi=200); "
+            "pix.save('/tmp/ocr_page.png')"
         )
-        cmd = f"python3 -c {shlex.quote(script)} && tesseract /tmp/ocr_page.png stdout -l {shlex.quote(lang)} 2>/dev/null"
+        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} && tesseract /tmp/ocr_page.png stdout -l {shlex.quote(lang)} 2>/dev/null"
       else:
         # Direct image OCR
         cmd = f"tesseract {shlex.quote(full_path)} stdout -l {shlex.quote(lang)} 2>/dev/null"

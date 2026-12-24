@@ -442,6 +442,58 @@ def test_facts_ledger_clear():
   assert "empty" in result.lower()
 
 
+def test_deadline_annotation_handles_list_content():
+  """Test that deadline annotation doesn't corrupt list-based content."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "test")
+  # Simulate a message with list content (image)
+  agent.messages = [
+      {"role": "system", "content": "test"},
+      {"role": "user", "content": "test"},
+      {"role": "tool", "tool_call_id": "call_1", "content": [
+          {"type": "text", "text": "Image: test.png"},
+          {"type": "image_url", "image_url": {"url": "data:image/png;base64,xxx"}},
+      ]},
+  ]
+  # Simulate the annotation logic
+  last_msg = agent.messages[-1]
+  annotation = "\n[5 minutes left for this step]"
+  if isinstance(last_msg.get("content"), str):
+    last_msg["content"] += annotation
+  elif isinstance(last_msg.get("content"), list):
+    last_msg["content"].append({"type": "text", "text": annotation})
+  # Verify list is still valid
+  assert isinstance(agent.messages[-1]["content"], list)
+  assert len(agent.messages[-1]["content"]) == 3
+  assert agent.messages[-1]["content"][-1]["type"] == "text"
+  assert "minutes left" in agent.messages[-1]["content"][-1]["text"]
+
+
+def test_content_size_handles_list():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "test")
+  # String content
+  assert agent._content_size("hello") == 5
+  # List content with text
+  list_content = [{"type": "text", "text": "hello"}, {"type": "image_url", "image_url": {"url": "data:..."}}]
+  size = agent._content_size(list_content)
+  assert size > 5  # Should include image URL length
+
+
+def test_compact_at_adaptive():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "test")
+  # Without context window
+  assert agent.compact_at() == serve.COMPACT_AT_TOKENS
+  # With context window
+  shared.context_window = 200000
+  expected = min(serve.COMPACT_AT_TOKENS, int(200000 * 0.6))
+  assert agent.compact_at() == expected
+
+
 # === Test document tools ===
 
 def test_read_pdf_uses_exec():
