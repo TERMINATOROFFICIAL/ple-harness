@@ -976,14 +976,16 @@ class RoleAgent:
         else:
           read_calls.append((orig_idx, call, args))
 
-      # Build execution plan: reads first (parallel), then each write group
-      # sequentially, then other potentially-conflicting calls sequentially.
+      # Build execution plan: (group, parallel_flag)
+      # - Read groups: parallel=True (run concurrently via asyncio.gather)
+      # - Write groups: parallel=False (run sequentially, same target file)
+      # - Other calls: parallel=False (single call per group, sequential)
       execution_plan = []
       if read_calls:
-        execution_plan.append(read_calls)
+        execution_plan.append((read_calls, True))
       for target, group in write_groups.items():
-        execution_plan.append(group)
-      execution_plan.extend([[c] for c in other_calls])
+        execution_plan.append((group, False))  # same-file writes: sequential
+      execution_plan.extend([([c], False) for c in other_calls])
 
       semaphore = asyncio.Semaphore(8)
 
@@ -1024,17 +1026,28 @@ class RoleAgent:
             return ({"role": "tool", "tool_call_id": call_id, "content": result["content"]}, None)
           return ({"role": "tool", "tool_call_id": call_id, "content": result}, None)
 
-      # Execute each group sequentially; within a group, run in parallel
+      # Execute each group; within a group, run in parallel only if marked.
+      # Write groups targeting the same file MUST run sequentially.
       all_results = {}  # orig_idx -> result
       base_idx = len(self.messages)
-      for group in execution_plan:
-        tasks = [
-            execute_call(call, args, base_idx + orig_idx)
-            for orig_idx, call, args in group
-        ]
-        group_results = await asyncio.gather(*tasks, return_exceptions=True)
-        for (orig_idx, call, args), result in zip(group, group_results):
-          all_results[orig_idx] = result
+      for group, parallel in execution_plan:
+        if parallel and len(group) > 1:
+          # Read-only group: run concurrently
+          tasks = [
+              execute_call(call, args, base_idx + orig_idx)
+              for orig_idx, call, args in group
+          ]
+          group_results = await asyncio.gather(*tasks, return_exceptions=True)
+          for (orig_idx, call, args), result in zip(group, group_results):
+            all_results[orig_idx] = result
+        else:
+          # Sequential: write group (same target) or single call
+          for orig_idx, call, args in group:
+            try:
+              result = await execute_call(call, args, base_idx + orig_idx)
+            except Exception as e:
+              result = e
+            all_results[orig_idx] = result
 
       # Reassemble results in original call order
       results = [all_results[i] for i in range(len(indexed_calls))]
@@ -1373,10 +1386,13 @@ except Exception as e:
           "quantity": quantity or None,
           "revision": revision or None,
       }
-      # Check for revision conflicts: same quantity, different revision
-      if quantity and revision:
+      # Check for revision conflicts: same source_file AND same quantity,
+      # different revision. Scoped to the same document to avoid
+      # superseding unrelated facts (e.g., Beam A span vs Beam B span).
+      if quantity and revision and source_file:
         for existing in self.facts_ledger:
-          if (existing.get("quantity") == quantity
+          if (existing.get("source_file") == source_file
+              and existing.get("quantity") == quantity
               and existing.get("revision")
               and existing["revision"] != revision
               and existing.get("status") not in ("superseded", "disputed")):
@@ -1902,6 +1918,10 @@ except Exception as e:
         cmd = f"tesseract {shlex.quote(full_path)} stdout -l {shlex.quote(lang)} 2>/dev/null"
 
       result = await self.session.exec(cmd, timeout_sec=120)
+      if result.get("truncated"):
+        return ("error: OCR output was truncated by the output size limit. "
+                "The extracted text is incomplete — the middle portion was omitted. "
+                "Try OCR on specific regions or smaller page sections.")
       if result.get("exit_code") == 0:
         return result.get("output", "(no text extracted)") or "(no text extracted - image may be blank or too low resolution)"
       return f"error: OCR failed: {result.get('output', 'Unknown error')}"
@@ -2107,21 +2127,26 @@ except Exception as e:
     elif expected_format in ("csv",):
       # CSV must have at least one row with consistent column count
       # A generic text file is not necessarily CSV
+      # Stream through ALL rows, validating column consistency. Does not
+      # load the entire file into memory.
       csv_check = await self.session.exec(
           f"python3 -c {shlex.quote('''import sys, csv
 with open(sys.argv[1], \"r\", errors=\"replace\") as f:
     reader = csv.reader(f)
-    rows = list(reader)
-    if len(rows) < 1:
-        print(\"EMPTY\"); sys.exit(1)
-    cols = len(rows[0])
-    if cols < 1:
-        print(\"NO_COLS\"); sys.exit(1)
-    for i, row in enumerate(rows[1:10], 2):
-        if len(row) != cols:
+    cols = None
+    row_count = 0
+    for i, row in enumerate(reader, 1):
+        row_count = i
+        if cols is None:
+            cols = len(row)
+            if cols < 1:
+                print(\"NO_COLS\"); sys.exit(1)
+        elif len(row) != cols:
             print(f\"INCONSISTENT at row {i}: {len(row)} vs {cols}\"); sys.exit(1)
-    print(f\"VALID_CSV rows={len(rows)} cols={cols}\")''')} {quoted}",
-          timeout_sec=15,
+    if row_count < 1:
+        print(\"EMPTY\"); sys.exit(1)
+    print(f\"VALID_CSV rows={row_count} cols={cols}\")''')} {quoted}",
+          timeout_sec=30,
       )
       csv_output = csv_check.get("output", "")
       if csv_check.get("exit_code") != 0 or "VALID_CSV" not in csv_output:
@@ -2392,20 +2417,22 @@ async def solve(session: taskbridge.Session) -> str:
   # Phase 1: Planner (read-only)
   # Snapshot checksums before planner runs to detect any file mutations.
   # The planner has bash access; integrity is enforced post-hoc.
+  # If the snapshot fails, ABORT planning — fail-closed, not fail-open.
   planner_before, planner_snap_err = await shared.snapshot_checksums()
+  if planner_before is None:
+    await session.log(f"planner snapshot failed: {planner_snap_err} — aborting")
+    final = session.final_message or "Task could not start."
+    return f"{final}\n\n---\n🚫 INTEGRITY ERROR: Could not snapshot files before planning — {planner_snap_err}"
   planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True, role="planner")
   await planner.setup(mcp_section)
   plan = await planner.run(until(1 - plan_share))
   await session.log(f"stage=plan complete chars={len(plan)}")
   # Verify planner did not modify any files
-  if planner_before is not None:
-    planner_issue = await shared.verify_checksums_unchanged(planner_before)
-    if planner_issue:
-      await session.log("planner integrity: VIOLATION detected")
-      final = session.final_message or "Task could not start."
-      return f"{final}\n\n---\n🚫 INTEGRITY VIOLATION: Planner modified files — {planner_issue}"
-  elif planner_snap_err:
-    await session.log(f"planner snapshot failed: {planner_snap_err}")
+  planner_issue = await shared.verify_checksums_unchanged(planner_before)
+  if planner_issue:
+    await session.log("planner integrity: VIOLATION detected")
+    final = session.final_message or "Task could not start."
+    return f"{final}\n\n---\n🚫 INTEGRITY VIOLATION: Planner modified files — {planner_issue}"
 
   # Phase 2: Worker (all tools)
   worker = RoleAgent(session, shared, worker_tools, WORKER, role="worker")

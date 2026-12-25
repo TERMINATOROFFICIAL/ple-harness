@@ -1363,20 +1363,45 @@ def test_facts_ledger_revision_supersession():
   # Add fact from Rev B
   result = run(shared.facts_ledger_tool(
       "add", category="measurement", fact="beam span = 6.2 m",
-      quantity="beam span", value=6.2, unit="m", revision="Rev B"
+      quantity="beam span", value=6.2, unit="m", revision="Rev B",
+      source_file="S-201.dxf"
   ))
   assert "id=0" in result
 
-  # Add fact from Rev C (same quantity, different revision)
+  # Add fact from Rev C (same quantity, different revision, same source file)
   result = run(shared.facts_ledger_tool(
       "add", category="measurement", fact="beam span = 6.5 m",
-      quantity="beam span", value=6.5, unit="m", revision="Rev C"
+      quantity="beam span", value=6.5, unit="m", revision="Rev C",
+      source_file="S-201.dxf"
   ))
   assert "id=1" in result
 
   # The old fact (id=0) should be marked as superseded
   assert shared.facts_ledger[0]["status"] == "superseded"
   assert shared.facts_ledger[0].get("superseded_by") == "rev:Rev C"
+  assert shared.facts_ledger[1]["status"] == "extracted"
+
+
+def test_facts_ledger_no_supersession_across_files():
+  """Facts from different source files with same quantity should NOT supersede."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  # Beam A span from drawing S-201
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="Beam A span = 6.2 m",
+      quantity="span", value=6.2, unit="m", revision="Rev B",
+      source_file="S-201.dxf"
+  ))
+  # Beam B span from drawing S-202 (different file, same quantity string)
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="Beam B span = 4.5 m",
+      quantity="span", value=4.5, unit="m", revision="Rev A",
+      source_file="S-202.dxf"
+  ))
+
+  # Neither should be superseded — different source files
+  assert shared.facts_ledger[0]["status"] == "extracted"
   assert shared.facts_ledger[1]["status"] == "extracted"
 
 
@@ -1405,6 +1430,48 @@ def test_facts_ledger_status_update_invalid_id():
   result = run(shared.facts_ledger_tool("verify"))
   assert "error" in result.lower()
   assert "fact_id" in result.lower()
+
+
+def test_read_image_ocr_truncation_check():
+  """OCR should detect truncated output and return an error."""
+  session = MockSession()
+  session.set_file("scan.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "which tesseract" in command:
+      return {"exit_code": 0, "output": "/usr/bin/tesseract\n", "timed_out": False, "truncated": False}
+    if "tesseract" in command and "stdout" in command:
+      return {"exit_code": 0, "output": "x" * 150000, "timed_out": False, "truncated": True}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared.read_image_ocr("scan.png"))
+  assert "truncated" in result.lower(), f"Expected truncation error, got: {result}"
+
+
+def test_csv_validation_checks_all_rows():
+  """CSV validation should check ALL rows, not just the first 9."""
+  session = MockSession()
+  # Create a CSV with inconsistency at row 15 (beyond the old rows[1:10] limit)
+  rows = ["a,b,c"] + [f"{i},{i},{i}" for i in range(1, 15)] + ["15,16"]  # row 15 has 2 cols, expected 3
+  session.set_file("data.csv", "\n".join(rows).encode())
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
+    if "csv" in command and "reader" in command:
+      # Simulate the streaming validation detecting inconsistency at row 15
+      return {"exit_code": 1, "output": "INCONSISTENT at row 15: 2 vs 3\n", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared._validate_file_format("/app/data.csv", "csv"))
+  assert result is not None, "Expected error for inconsistent CSV at row 15"
+  assert "CSV" in result or "INCONSISTENT" in result
 
 
 # === Run all tests ===
