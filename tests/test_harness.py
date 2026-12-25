@@ -1494,6 +1494,32 @@ def test_facts_ledger_verify_requires_evidence():
   assert shared.facts_ledger[0]["status"] == "verified"
 
 
+def test_estimate_prompt_tokens_handles_images():
+  """Token estimator should handle image content separately from text."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, [], "test")
+
+  # Text-only message: chars / 4
+  agent.messages = [{"role": "user", "content": "x" * 400}]
+  tokens = agent.estimate_prompt_tokens()
+  assert tokens == 100, f"Expected 100 tokens for 400 chars, got {tokens}"
+
+  # Image message: base64 length / 750
+  b64_data = "A" * 7500  # 7500 base64 chars
+  agent.messages = [{
+      "role": "user",
+      "content": [
+          {"type": "text", "text": "Look at this:"},
+          {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_data}"}},
+      ],
+  }]
+  tokens = agent.estimate_prompt_tokens()
+  # Text: 14 chars / 4 = 3, Image: 7500+22 (data URL prefix) / 750 = ~10
+  assert tokens >= 10, f"Expected at least 10 tokens for image, got {tokens}"
+  assert tokens < 100, f"Image should be estimated conservatively, got {tokens}"
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":

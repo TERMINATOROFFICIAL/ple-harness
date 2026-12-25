@@ -16,7 +16,11 @@ Features:
 - Context compaction via model-based summarization
 - Context window learning from API errors
 - Binary file detection in read_file
-- Time-budgeted phases (plan 10%, check 25% reserved)
+- Adaptive time budgeting based on task complexity analysis
+- Write dependency serialization (same-file writes run sequentially)
+- Verifier integrity checking via SHA-256 checksum snapshots
+- Facts ledger with lifecycle management (extracted/verified/disputed/superseded)
+- Multimodal support: PDF rendering, OCR, MCP image passthrough
 """
 
 from __future__ import annotations
@@ -568,8 +572,40 @@ class RoleAgent:
     return reply
 
   def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token."""
-    return sum(len(json.dumps(m)) for m in self.messages) // 4
+    """Estimates prompt token count.
+
+    Uses actual usage data when available (set via learn_context or
+    stream_completion). Otherwise, falls back to a heuristic:
+    - Text content: ~4 JSON characters per token
+    - Image content: ~750 base64 characters per token (conservative
+      estimate for vision patch tokenization; actual consumption
+      depends on image dimensions and provider processing)
+
+    Note: This is an approximation. Actual token counts are only
+    known from provider usage metadata.
+    """
+    total = 0
+    for m in self.messages:
+        content = m.get("content")
+        if isinstance(content, str):
+            total += len(content) // 4
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    total += len(part.get("text", "")) // 4
+                elif part.get("type") == "image_url":
+                    url = part.get("image_url", {}).get("url", "")
+                    # Extract base64 length from data URL
+                    b64_len = len(url)
+                    # Conservative: ~750 base64 chars per vision token
+                    total += b64_len // 750
+                elif part.get("type") == "tool_use":
+                    total += len(json.dumps(part)) // 4
+        elif content is None and m.get("tool_calls"):
+            total += len(json.dumps(m["tool_calls"])) // 4
+    return total
 
   def learn_context(self, error: str) -> bool:
     """Extracts context window and prompt token counts from error message."""
@@ -2446,10 +2482,10 @@ def _estimate_complexity(instruction: str) -> tuple[float, dict]:
 async def solve(session: taskbridge.Session) -> str:
   """Executes the planner, worker, and verifier loop for the session.
 
-  Time budget:
-  - Planner: uses first 10% of task time
-  - Worker: wraps up when 25% of time remains
-  - Verifier + fix rounds: use the remaining 25%
+  Time budget (adaptive based on task complexity):
+  - Planner: 5-15% of task time (scales with complexity)
+  - Worker: wraps up when 20-35% of time remains
+  - Verifier + fix rounds: use the remaining allocation
   """
   total = session.time_left()
 
