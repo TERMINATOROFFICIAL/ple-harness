@@ -710,7 +710,7 @@ class RoleAgent:
       }]
       notes_reply = await self.stream_completion(summary_input, tool_choice="none")
     except Exception as exc:
-      await self.session.log(f"context: notes failed ({str(exc)[:200]})")
+      await self.session.log(f"context notes error={type(exc).__name__}")
       return bool(cuts)
     text = notes_reply.text.strip()
     if not text:
@@ -730,7 +730,8 @@ class RoleAgent:
 
   async def run_tool(self, name: str, args: dict) -> str:
     """Dispatches a tool call. Delegates to shared for MCP tools."""
-    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    # Log operational metadata only — never tool arguments (may contain task content)
+    await self.session.log(f"tool={name}")
     try:
       if name == "mcp_call":
         name = str(args.get("tool", ""))
@@ -826,7 +827,9 @@ class RoleAgent:
     left = self.session.time_left()
     if left is not None and left > until:
       wait = min(wait, left - until)
-    await self.session.log(f"model call failed ({error_str[:200]}); again in {wait:.0f} s")
+    # Log error type only — error messages may contain task content
+    err_type = type(exc).__name__ if exc else "Unknown"
+    await self.session.log(f"model_call error={err_type} retry_in={wait:.0f}s")
     await asyncio.sleep(wait)
     return True
 
@@ -935,22 +938,33 @@ class RoleAgent:
       # Calls within a group run in parallel; groups run sequentially.
       indexed_calls = list(enumerate(zip(reply.calls.values(), arguments)))
       read_calls = []  # (orig_idx, call, args)
-      write_groups: dict[str, list] = {}  # target_path -> [(orig_idx, call, args)]
-      other_calls = []  # bash with writes, MCP, etc.
+      write_groups: dict[str, list] = {}  # normalized_target_path -> [(orig_idx, call, args)]
+      other_calls = []  # bash (always mutating), MCP, etc.
+
+      def _normalize_path(p: str) -> str:
+        """Normalizes a path for grouping: resolves ./, ../, and absolute forms."""
+        if not p:
+          return p
+        # Resolve to absolute path within workdir, then make relative
+        abs_p = self.shared.path(p)
+        workdir = self.shared.path(".")
+        if abs_p.startswith(workdir):
+          return abs_p[len(workdir):].lstrip("/")
+        return abs_p
 
       for orig_idx, (call, args) in indexed_calls:
         name = call["name"]
         target = _write_target(name, args)
         if target:
-          write_groups.setdefault(target, []).append((orig_idx, call, args))
+          # Normalize path before grouping to handle aliasing
+          write_groups.setdefault(_normalize_path(target), []).append((orig_idx, call, args))
         elif name in WRITE_TOOLS:
           other_calls.append((orig_idx, call, args))
-        elif name == "bash" and isinstance(args, dict):
-          cmd = args.get("command", "")
-          if re.search(r"\b(rm|mv|cp|touch|mkdir|tee)\b", cmd) or re.search(r"[^&]>>?\s*[^&]", cmd):
-            other_calls.append((orig_idx, call, args))
-          else:
-            read_calls.append((orig_idx, call, args))
+        elif name == "bash":
+          # ALL bash commands are treated as potentially mutating and are
+          # serialized. Command-text-based write detection is bypassable
+          # (e.g., python3 -c "...write_text()").
+          other_calls.append((orig_idx, call, args))
         else:
           read_calls.append((orig_idx, call, args))
 
@@ -967,7 +981,8 @@ class RoleAgent:
 
       async def execute_call(call, args, idx):
         async with semaphore:
-          await self.session.log(f"{call['name']} {call['arguments'][:200]}")
+          # Log operational metadata only — never tool arguments
+          await self.session.log(f"tool={call['name']} parallel")
           result = (
               await self.run_tool(call["name"], args)
               if isinstance(args, dict)
@@ -1072,16 +1087,24 @@ class SharedState:
     annotations = tool_spec.get("annotations") or {}
     return annotations.get("readOnlyHint") is True
 
-  async def snapshot_checksums(self) -> dict[str, str]:
-    """Snapshots md5 checksums of all files in the workdir.
+  async def snapshot_checksums(self) -> tuple[dict[str, str] | None, str | None]:
+    """Snapshots SHA-256 checksums of all files in the workdir.
 
-    Used to detect file modifications by the verifier role. Returns a
-    dict mapping relative paths to md5 hashes.
+    Returns (checksums_dict, error_message). If the snapshot command
+    fails, times out, or is truncated, returns (None, error_message).
+    The caller must treat a snapshot failure as a blocking condition.
     """
     result = await self.session.exec(
-        f"cd {shlex.quote(self.path('.'))} && find . -type f -exec md5sum {{}} + 2>/dev/null",
-        timeout_sec=30,
+        f"cd {shlex.quote(self.path('.'))} && find . -type f -exec sha256sum {{}} + 2>/dev/null",
+        timeout_sec=60,
     )
+    # Check for truncation or failure
+    if result.get("timed_out"):
+      return None, "snapshot timed out"
+    if result.get("truncated"):
+      return None, "snapshot output truncated — incomplete file inventory"
+    if result.get("exit_code") != 0:
+      return None, f"snapshot command failed (exit {result.get('exit_code')})"
     checksums = {}
     for line in result.get("output", "").strip().split("\n"):
       line = line.strip()
@@ -1090,24 +1113,31 @@ class SharedState:
       parts = line.split(None, 1)
       if len(parts) == 2:
         checksums[parts[1].lstrip("./")] = parts[0]
-    return checksums
+    return checksums, None
 
   async def verify_checksums_unchanged(self, before: dict[str, str]) -> str | None:
-    """Checks that no original file was modified or deleted.
+    """Checks that no original file was modified, deleted, or added.
 
     Returns None if all files unchanged, or an error message describing
-    what changed. New files are allowed (temp files); modifications and
-    deletions of original files are not.
+    what changed. Both modifications/deletions of original files AND
+    unexpected new files are integrity violations.
     """
-    after = await self.snapshot_checksums()
-    changed = []
+    after, err = await self.snapshot_checksums()
+    if err:
+      return f"post-verification snapshot failed: {err}"
+    issues = []
+    # Check original files: modified or deleted
     for path, old_hash in before.items():
       if path not in after:
-        changed.append(f"{path} (deleted)")
+        issues.append(f"{path} (deleted)")
       elif after[path] != old_hash:
-        changed.append(f"{path} (modified)")
-    if changed:
-      return "Files were modified during verification: " + ", ".join(changed[:10])
+        issues.append(f"{path} (modified)")
+    # Check for unexpected new files
+    for path in after:
+      if path not in before:
+        issues.append(f"{path} (new file created)")
+    if issues:
+      return "Files changed during verification: " + ", ".join(issues[:10])
     return None
 
   def set_deliverables(self, deliverables: list[dict]) -> None:
@@ -1294,13 +1324,13 @@ except Exception as e:
         await client.initialize()
         tools = await client.list_tools()
       except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
-        await self.session.log(f"MCP server {spec['name']} unavailable: {exc}")
+        await self.session.log(f"mcp_server={spec['name']} error={type(exc).__name__}")
         continue
       self.mcp_servers[spec["name"]] = client
       for t in tools:
         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{spec['name']}__{t['name']}")
         self.mcp_tools[unique_name(name, self.mcp_tools)] = (client, t)
-      await self.session.log(f"MCP server {spec['name']}: {len(tools)} tools")
+      await self.session.log(f"mcp_server={spec['name']} tools={len(tools)}")
     if not self.mcp_tools:
       return ""
     servers: dict[str, list[str]] = []
@@ -1445,6 +1475,10 @@ except Exception as e:
     )
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(pages_json)}"
     result = await self.session.exec(cmd, timeout_sec=60)
+    if result.get("truncated"):
+      return (f"error: PDF text extraction output was truncated by the output size limit. "
+              f"The document may be too large for a single extraction. "
+              f"Try extracting specific pages using the 'pages' parameter.")
     if result.get("exit_code") == 0:
       return result.get("output", "(no output)")
     output = result.get("output", "")
@@ -1457,6 +1491,8 @@ except Exception as e:
       else:
         fallback_cmd = f"pdftotext -layout {quoted} - 2>/dev/null"
       fb = await self.session.exec(fallback_cmd, timeout_sec=60)
+      if fb.get("truncated"):
+        return "error: PDF text extraction (pdftotext fallback) output was truncated by the output size limit. Try specific pages."
       if fb.get("exit_code") == 0 and fb.get("output", "").strip():
         return fb["output"] + "\n\n(note: extracted via pdftotext fallback; pypdf not available)"
       return "error: neither pypdf nor pdftotext is available in the task container. Cannot extract PDF text."
@@ -1478,6 +1514,8 @@ except Exception as e:
     )
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)}"
     result = await self.session.exec(cmd, timeout_sec=60)
+    if result.get("truncated"):
+      return "error: DOCX text extraction output was truncated by the output size limit. The document may be too large."
     if result.get("exit_code") == 0:
       return result.get("output", "(empty document)") or "(empty document)"
     output = result.get("output", "")
@@ -1499,6 +1537,8 @@ except Exception as e:
           f"python3 -c {shlex.quote(fallback_script)} {shlex.quote(full_path)}",
           timeout_sec=30,
       )
+      if fb.get("truncated"):
+        return "error: DOCX text extraction (stdlib fallback) output was truncated by the output size limit."
       if fb.get("exit_code") == 0 and fb.get("output", "").strip():
         return fb["output"] + "\n\n(note: extracted via stdlib fallback; python-docx not available)"
       return "error: neither python-docx nor stdlib extraction worked. Cannot read DOCX."
@@ -1540,6 +1580,8 @@ except Exception as e:
     )
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(sheet_json)}"
     result = await self.session.exec(cmd, timeout_sec=60)
+    if result.get("truncated"):
+      return "error: XLSX extraction output was truncated by the output size limit. The spreadsheet may be too large. Try reading specific sheets."
     if result.get("exit_code") == 0:
       return result.get("output", "(empty spreadsheet)")
     output = result.get("output", "")
@@ -1589,6 +1631,8 @@ except Exception as e:
           f"python3 -c {shlex.quote(fallback_script)} {shlex.quote(full_path)} {shlex.quote(sheet_json)}",
           timeout_sec=30,
       )
+      if fb.get("truncated"):
+        return "error: XLSX extraction (stdlib fallback) output was truncated by the output size limit."
       if fb.get("exit_code") == 0 and fb.get("output", "").strip():
         return fb["output"] + "\n\n(note: extracted via stdlib fallback; openpyxl not available)"
       return "error: neither openpyxl nor stdlib extraction worked. Cannot read XLSX."
@@ -1623,6 +1667,11 @@ except Exception as e:
         cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page}"
         result = await self.session.exec(cmd, timeout_sec=60)
         b64 = result.get("output", "").strip()
+        # Check truncation — base64 image data must not be transported through
+        # a capped stdout channel. If truncated, the image data is corrupted.
+        if result.get("truncated"):
+          return (f"error: Rendered image exceeds the output size limit and was truncated. "
+                  f"Cannot deliver image data. Try viewing a specific region or use a lower DPI.")
         if b64 and result.get("exit_code") == 0:
           return {
               "_image_b64": b64,
@@ -1638,6 +1687,8 @@ except Exception as e:
               f"pdftoppm -f {page} -l {page} -r 150 -png -singlefile {quoted} {shlex.quote(tmp_out)} 2>/dev/null && base64 -w0 {shlex.quote(tmp_out + '.png')} && rm -f {shlex.quote(tmp_out + '.png')}",
               timeout_sec=60,
           )
+          if fb.get("truncated"):
+            return "error: Rendered image exceeds the output size limit and was truncated (pdftoppm fallback)."
           if fb.get("exit_code") == 0 and fb.get("output", "").strip():
             return {
                 "_image_b64": fb["output"].strip(),
@@ -1770,20 +1821,25 @@ except Exception as e:
   async def verify_deliverables(self, paths: list[str]) -> str:
     """Checks that deliverable files exist, are non-empty, and are readable.
 
-    If a deliverables checklist is set (by the planner), verifies ALL
-    expected deliverables, not just the paths provided. Reports per-item
-    PASS/FAIL/NOT_VERIFIED status.
+    Always verifies the union of registered checklist paths and any
+    explicitly supplied paths. This ensures mandatory deliverables are
+    never omitted, even if the verifier supplies only a subset.
 
     Args:
       paths: List of file paths to verify (relative to workdir or absolute).
-             If empty and checklist exists, uses checklist paths.
+             Always merged with checklist paths (deduplicated).
 
     Returns:
       Verification report with per-deliverable status
     """
-    # Use checklist paths if no paths provided and checklist exists
-    if not paths and self.deliverables_checklist:
-      paths = [d.get("path", "") for d in self.deliverables_checklist if d.get("path")]
+    # Always use the union of checklist paths and supplied paths
+    all_paths = set(paths or [])
+    if self.deliverables_checklist:
+      for d in self.deliverables_checklist:
+        p = d.get("path", "")
+        if p:
+          all_paths.add(p)
+    paths = sorted(all_paths)
     if not paths:
       return "No deliverable paths provided and no checklist defined."
 
@@ -1918,6 +1974,15 @@ except Exception as e:
     MAX_EXPONENT = 1000
     MAX_MAGNITUDE = 1e15
 
+    def safe_pow(base, exp):
+      """Safe power function with exponent limit check."""
+      if abs(exp) > MAX_EXPONENT:
+        raise ValueError(f"Exponent too large: {exp} (max {MAX_EXPONENT})")
+      result = base ** exp
+      if abs(result) > MAX_MAGNITUDE:
+        raise ValueError(f"Result too large: {result} (max {MAX_MAGNITUDE})")
+      return result
+
     if len(expression) > MAX_EXPR_LEN:
       return f"Error: expression too long (max {MAX_EXPR_LEN} chars)"
 
@@ -1928,7 +1993,7 @@ except Exception as e:
         "min": min,
         "max": max,
         "round": round,
-        "pow": pow,
+        "pow": safe_pow,
         "floor": math.floor,
         "ceil": math.ceil,
     }
@@ -2092,7 +2157,7 @@ async def solve(session: taskbridge.Session) -> str:
   plan_share = 0.05 + complexity * 0.10  # 5% to 15%
   check_share = 0.20 + complexity * 0.15  # 20% to 35%
   
-  await session.log(f"Task complexity: {complexity:.2f} {debug}, plan_share={plan_share:.2f}, check_share={check_share:.2f}")
+  await session.log(f"budget complexity={complexity:.2f} plan_share={plan_share:.2f} check_share={check_share:.2f}")
   
   def until(share):
     """Computes remaining seconds when share of total time is left."""
@@ -2143,15 +2208,28 @@ async def solve(session: taskbridge.Session) -> str:
       verifier_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
 
   # Phase 1: Planner (read-only)
+  # Snapshot checksums before planner runs to detect any file mutations.
+  # The planner has bash access; integrity is enforced post-hoc.
+  planner_before, planner_snap_err = await shared.snapshot_checksums()
   planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True, role="planner")
   await planner.setup(mcp_section)
   plan = await planner.run(until(1 - plan_share))
-  await session.log(f"plan: {plan[:1000]}")
+  await session.log(f"stage=plan complete chars={len(plan)}")
+  # Verify planner did not modify any files
+  if planner_before is not None:
+    planner_issue = await shared.verify_checksums_unchanged(planner_before)
+    if planner_issue:
+      await session.log("planner integrity: VIOLATION detected")
+      final = session.final_message or "Task could not start."
+      return f"{final}\n\n---\n🚫 INTEGRITY VIOLATION: Planner modified files — {planner_issue}"
+  elif planner_snap_err:
+    await session.log(f"planner snapshot failed: {planner_snap_err}")
 
   # Phase 2: Worker (all tools)
   worker = RoleAgent(session, shared, worker_tools, WORKER, role="worker")
   await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}")
   summary = await worker.run(until(check_share), final=True)
+  await session.log(f"stage=worker complete chars={len(summary)}")
 
   # Phase 3: Verifier + fix rounds
   verification_status = "NOT_VERIFIED"  # Track verification state
@@ -2160,17 +2238,23 @@ async def solve(session: taskbridge.Session) -> str:
       break
     # Snapshot file checksums before verifier runs. The verifier has full
     # bash access; we detect any file modifications afterward.
-    checksums_before = await shared.snapshot_checksums()
+    # If the snapshot fails, fail-closed: skip verification rather than
+    # risk an incomplete integrity check.
+    checksums_before, snap_err = await shared.snapshot_checksums()
+    if checksums_before is None:
+      await session.log(f"verifier snapshot failed: {snap_err} — skipping verification")
+      verification_status = "NOT_VERIFIED"
+      break
     verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True, role="verifier")
     checklist_summary = shared.get_deliverables_summary()
     review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
     verdict = await verifier.run(until(check_share / 2))
-    await session.log(f"verifier: {verdict[:1000]}")
+    await session.log(f"stage=verifier complete chars={len(verdict)}")
     # Check that the verifier did not modify any files
     checksum_issue = await shared.verify_checksums_unchanged(checksums_before)
     if checksum_issue:
-      await session.log(f"verifier integrity: {checksum_issue}")
+      await session.log("verifier integrity: VIOLATION detected")
       verification_status = "INTEGRITY_VIOLATION"
       final = summary or session.final_message or "Task completed."
       return f"{final}\n\n---\n🚫 INTEGRITY VIOLATION: {checksum_issue}"

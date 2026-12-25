@@ -60,14 +60,14 @@ class MockSession:
       return {"exit_code": 0, "output": f"{size}\n", "timed_out": False}
     if command.startswith("file ") or command.startswith("ls -la"):
       return {"exit_code": 0, "output": "test file: ASCII text\n", "timed_out": False}
-    if "find" in command and "md5sum" in command:
-      # Simulate: find . -type f -exec md5sum {} +
+    if "find" in command and "sha256sum" in command:
+      # Simulate: find . -type f -exec sha256sum {} +
       import hashlib
       lines = []
       for path, data in sorted(self._files.items()):
-        h = hashlib.md5(data).hexdigest()
+        h = hashlib.sha256(data).hexdigest()
         lines.append(f"{h} ./{path}")
-      return {"exit_code": 0, "output": "\n".join(lines) + ("\n" if lines else ""), "timed_out": False}
+      return {"exit_code": 0, "output": "\n".join(lines) + ("\n" if lines else ""), "timed_out": False, "truncated": False}
     if "python3" in command:
       return {"exit_code": 0, "output": "42\n", "timed_out": False}
     if "pypdf" in command or "docx" in command or "openpyxl" in command:
@@ -950,7 +950,8 @@ def test_snapshot_and_verify_checksums():
   shared = serve.SharedState(session)
 
   # Snapshot
-  before = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums())
+  assert err is None
   assert "report.md" in before
 
   # No changes — should pass
@@ -972,7 +973,8 @@ def test_snapshot_detects_deletion():
   session.set_file("other.txt", "other")
   shared = serve.SharedState(session)
 
-  before = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums())
+  assert err is None
   assert len(before) == 2
 
   # Delete a file
@@ -981,6 +983,23 @@ def test_snapshot_detects_deletion():
   assert result is not None
   assert "deleted" in result
   assert "report.md" in result
+
+
+def test_snapshot_detects_new_file():
+  """Checksum verification should detect newly created files."""
+  session = MockSession()
+  session.set_file("report.md", "content")
+  shared = serve.SharedState(session)
+
+  before, err = run(shared.snapshot_checksums())
+  assert err is None
+
+  # Create a new file
+  session.set_file("unexpected.txt", "new content")
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is not None
+  assert "new file" in result
+  assert "unexpected.txt" in result
 
 
 def test_planner_can_register_deliverable_verifier_cannot():
@@ -1032,6 +1051,61 @@ def test_bash_allowed_for_read_only_roles():
     # python3 should work (needed for recalculations)
     result = run(agent.run_tool("bash", {"command": "python3 -c 'print(1+1)'"}))
     assert "not allowed" not in result.lower(), f"{role} bash 'python3' should work, got: {result}"
+
+
+def test_verify_calc_pow_exponent_limit():
+  """pow() must enforce the same exponent limit as the ** operator."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+  # pow(2, 100000) should be rejected (exponent > 1000)
+  result = run(shared.verify_calc("pow(2, 100000)"))
+  assert "Error" in result or "exponent" in result.lower(), \
+      f"pow() with huge exponent should be rejected, got: {result}"
+  # 2 ** 100000 should also be rejected
+  result = run(shared.verify_calc("2 ** 100000"))
+  assert "Error" in result or "exponent" in result.lower(), \
+      f"** with huge exponent should be rejected, got: {result}"
+  # pow(2, 10) should work
+  result = run(shared.verify_calc("pow(2, 10)"))
+  assert "Result: 1024" in result, f"pow(2, 10) should work, got: {result}"
+
+
+def test_verify_deliverables_union_of_checklist_and_supplied():
+  """verify_deliverables should check union of checklist and supplied paths."""
+  session = MockSession()
+  session.set_file("out/report.md", "# Report")
+  session.set_file("out/notes.txt", "some notes")
+  shared = serve.SharedState(session)
+  shared.deliverables_checklist = [
+      {"path": "out/report.md", "format": "md"},
+      {"path": "out/notes.txt", "format": "txt"},
+      {"path": "out/missing.md", "format": "md"},
+  ]
+  # Supply only one path — the other checklist items should still be checked
+  result = run(shared.verify_deliverables(["out/report.md"]))
+  assert "PASS: out/report.md" in result
+  assert "PASS: out/notes.txt" in result, \
+      f"Checklist item not supplied by verifier should still be checked, got: {result}"
+  assert "FAIL: out/missing.md" in result or "MISSING" in result, \
+      f"Missing checklist item should be reported, got: {result}"
+
+
+def test_read_pdf_truncation_check():
+  """read_pdf should detect truncated output and return an error."""
+  session = MockSession()
+  session.set_file("big.pdf", b"%PDF-1.4 fake")
+  shared = serve.SharedState(session)
+
+  # Override exec to return truncated output
+  original_exec = session.exec
+  async def truncated_exec(command, timeout_sec=120):
+    if "pypdf" in command or "PdfReader" in command:
+      return {"exit_code": 0, "output": "x" * 200000, "timed_out": False, "truncated": True}
+    return await original_exec(command, timeout_sec)
+  session.exec = truncated_exec
+
+  result = run(shared.read_pdf("big.pdf"))
+  assert "truncated" in result.lower(), f"Expected truncation error, got: {result}"
 
 
 # === Run all tests ===
