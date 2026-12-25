@@ -128,7 +128,7 @@ keyword matching.
 
 ## Model
 
-Configured for `google-cloud/gemini-3.8-flash`. Can be switched to any
+Configured for `google-cloud/gemini-4-hydrogen`. Can be switched to any
 Google-sponsored model by updating `model_api` in `submission.yaml`.
 
 ## Files

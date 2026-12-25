@@ -2,7 +2,7 @@
 
 **Commit:** `f7fe74b24aeeb19688823e2ec04fee9e71dcf251`
 **Repository:** https://github.com/TERMINATOROFFICIAL/ple-harness
-**Model:** `google-cloud/gemini-3.8-flash`
+**Model:** `google-cloud/gemini-4-hydrogen`
 
 ---
 
