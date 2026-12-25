@@ -37,6 +37,10 @@ import openai
 import taskbridge
 
 MODEL = os.environ["MODEL_NAME"]
+# Optional separate model for the verifier role. When set, the verifier
+# uses this model instead of the default MODEL, providing independent
+# verification (reduces correlated errors between worker and verifier).
+VERIFIER_MODEL = os.environ.get("VERIFIER_MODEL", MODEL)
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
@@ -502,7 +506,7 @@ class Reply:
 class RoleAgent:
   """A single agent role (planner, worker, or verifier) with its own tools."""
 
-  def __init__(self, session, shared, role_tools, system_template, read_only=False, role="worker"):
+  def __init__(self, session, shared, role_tools, system_template, read_only=False, role="worker", model=None):
     self.session = session
     self.shared = shared  # Shared state: MCP tools, context, etc.
     self.tools = list(role_tools)
@@ -511,6 +515,9 @@ class RoleAgent:
     self.role = role
     self.system_template = system_template
     self.prompt_tokens = 0
+    # Model override per role. Verifier can use a different model than
+    # the worker for independent verification.
+    self.model = model or (VERIFIER_MODEL if role == "verifier" else MODEL)
 
   async def setup(self, mcp_section, extra_user=""):
     """Initializes the conversation for this role."""
@@ -527,15 +534,16 @@ class RoleAgent:
         {"role": "user", "content": self.session.instruction + extra_user},
     ]
 
-  async def stream_completion(self, messages, tool_choice="auto", reserve=None) -> Reply:
+  async def stream_completion(self, messages, tool_choice="auto", reserve=None, model=None) -> Reply:
     """Streams a model completion and accumulates the response."""
     reserve = WRAP_UP_SEC if reserve is None else reserve
     left = self.session.time_left()
     reply = Reply()
+    model = model or self.model
 
     async def read():
       stream = await client.chat.completions.create(
-          model=MODEL,
+          model=model,
           messages=marked(messages),
           tools=self.tools if tool_choice == "auto" else None,
           tool_choice=tool_choice,
@@ -561,7 +569,7 @@ class RoleAgent:
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await self.session.usage(
-          MODEL,
+          model,
           reply.usage.prompt_tokens,
           reply.usage.completion_tokens,
           getattr(details, "cached_tokens", 0) or 0,

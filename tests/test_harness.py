@@ -1520,6 +1520,24 @@ def test_estimate_prompt_tokens_handles_images():
   assert tokens < 100, f"Image should be estimated conservatively, got {tokens}"
 
 
+def test_verifier_uses_separate_model():
+  """Verifier role should use VERIFIER_MODEL when set, else default MODEL."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  # Default: verifier uses MODEL (test-model from env)
+  verifier = serve.RoleAgent(session, shared, [], "test", read_only=True, role="verifier")
+  assert verifier.model == "test-model", f"Expected default model, got {verifier.model}"
+
+  # Worker uses MODEL
+  worker = serve.RoleAgent(session, shared, [], "test", role="worker")
+  assert worker.model == "test-model"
+
+  # Explicit model override
+  verifier2 = serve.RoleAgent(session, shared, [], "test", read_only=True, role="verifier", model="other-model")
+  assert verifier2.model == "other-model"
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":
