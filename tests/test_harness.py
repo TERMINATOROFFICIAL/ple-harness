@@ -1329,6 +1329,84 @@ def test_validate_format_csv_rejects_inconsistent():
   assert "CSV" in result
 
 
+def test_facts_ledger_lifecycle_verify():
+  """Facts ledger should support verify/dispute/supersede status transitions."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  # Add a fact
+  result = run(shared.facts_ledger_tool("add", category="measurement", fact="beam span = 6.2 m"))
+  assert "id=0" in result
+  assert "extracted" in result.lower()
+
+  # Verify the fact
+  result = run(shared.facts_ledger_tool("verify", fact_id=0))
+  assert "VERIFIED" in result
+  assert shared.facts_ledger[0]["status"] == "verified"
+
+  # Dispute it
+  result = run(shared.facts_ledger_tool("dispute", fact_id=0))
+  assert "DISPUTED" in result
+  assert shared.facts_ledger[0]["status"] == "disputed"
+
+  # Set custom status
+  result = run(shared.facts_ledger_tool("set_status", fact_id=0, status="cross_checked"))
+  assert "CROSS_CHECKED" in result
+  assert shared.facts_ledger[0]["status"] == "cross_checked"
+
+
+def test_facts_ledger_revision_supersession():
+  """Adding a fact with same quantity but different revision should supersede the old one."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  # Add fact from Rev B
+  result = run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="beam span = 6.2 m",
+      quantity="beam span", value=6.2, unit="m", revision="Rev B"
+  ))
+  assert "id=0" in result
+
+  # Add fact from Rev C (same quantity, different revision)
+  result = run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="beam span = 6.5 m",
+      quantity="beam span", value=6.5, unit="m", revision="Rev C"
+  ))
+  assert "id=1" in result
+
+  # The old fact (id=0) should be marked as superseded
+  assert shared.facts_ledger[0]["status"] == "superseded"
+  assert shared.facts_ledger[0].get("superseded_by") == "rev:Rev C"
+  assert shared.facts_ledger[1]["status"] == "extracted"
+
+
+def test_facts_ledger_get_shows_status():
+  """get action should display fact status."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  run(shared.facts_ledger_tool("add", category="measurement", fact="load = 10 kN"))
+  run(shared.facts_ledger_tool("verify", fact_id=0))
+
+  result = run(shared.facts_ledger_tool("get"))
+  assert "VERIFIED" in result
+  assert "id=0" in result
+
+
+def test_facts_ledger_status_update_invalid_id():
+  """Status updates with invalid fact_id should return an error."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  result = run(shared.facts_ledger_tool("verify", fact_id=99))
+  assert "error" in result.lower()
+  assert "out of range" in result.lower()
+
+  result = run(shared.facts_ledger_tool("verify"))
+  assert "error" in result.lower()
+  assert "fact_id" in result.lower()
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":

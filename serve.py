@@ -257,11 +257,11 @@ DOC_TOOLS = [
     ),
     tool(
         "facts_ledger",
-        "Record or retrieve engineering facts with provenance. Use 'add' to record a fact, 'get' to retrieve all facts, 'clear' to clear the ledger. Facts include source file, page, confidence, and status. Preserved across context compaction.",
+        "Record or retrieve engineering facts with provenance and lifecycle management. Use 'add' to record a fact, 'get' to retrieve all facts, 'verify'/'dispute'/'supersede'/'set_status' to update a fact's status by fact_id, 'clear' to clear the ledger. Fact lifecycle: extracted -> cross_checked -> verified, or disputed/superseded on conflicts. Preserved across context compaction.",
         ["action"],
         action={
             "type": "string",
-            "description": "Action: 'add', 'get', or 'clear'",
+            "description": "Action: 'add', 'get', 'clear', 'verify', 'dispute', 'supersede', 'set_status'",
         },
         category={
             "type": "string",
@@ -285,7 +285,7 @@ DOC_TOOLS = [
         },
         revision={
             "type": "string",
-            "description": "Drawing/document revision (e.g., 'Rev C', '2024-01')",
+            "description": "Drawing/document revision (e.g., 'Rev C', '2024-01'). Adding a fact with the same quantity but a different revision marks the old one as superseded.",
         },
         source_file={
             "type": "string",
@@ -302,6 +302,14 @@ DOC_TOOLS = [
         fact_type={
             "type": "string",
             "description": "Type: 'input', 'assumption', 'derived' (default 'input')",
+        },
+        fact_id={
+            "type": "integer",
+            "description": "Fact index for status updates (verify/dispute/supersede/set_status)",
+        },
+        status={
+            "type": "string",
+            "description": "New status for 'set_status': 'extracted', 'cross_checked', 'verified', 'disputed', 'superseded'",
         },
     ),
     tool(
@@ -769,7 +777,7 @@ class RoleAgent:
           # Block shared state mutation for read-only roles
           if name == "facts_ledger":
             action = args.get("action", "")
-            if action in ("add", "clear"):
+            if action in ("add", "clear", "verify", "dispute", "supersede", "set_status"):
               return f"error: facts_ledger '{action}' is not allowed in read-only mode (read 'get' only)"
           if name == "register_deliverable":
             # Planner may register deliverables (part of planning output).
@@ -1319,11 +1327,15 @@ except Exception as e:
       source_file: str = "", page: str = "", confidence: str = "medium",
       fact_type: str = "input", value: float | None = None,
       unit: str = "", quantity: str = "", revision: str = "",
+      fact_id: int | None = None, status: str = "",
   ) -> str:
     """Records or retrieves engineering facts with provenance and typed quantities.
 
+    Supports a fact lifecycle: EXTRACTED -> CROSS_CHECKED -> VERIFIED,
+    or DISPUTED / SUPERSEDED when conflicts arise.
+
     Args:
-      action: 'add', 'get', or 'clear'
+      action: 'add', 'get', 'clear', 'verify', 'dispute', 'supersede', 'set_status'
       category: Fact category (measurement, constraint, assumption, finding, calculation)
       fact: The fact to record
       source_file: Source file path for provenance
@@ -1334,15 +1346,20 @@ except Exception as e:
       unit: Unit of measurement (optional)
       quantity: What is being measured (optional)
       revision: Drawing/document revision (optional)
+      fact_id: Index of fact to update (for verify/dispute/supersede/set_status)
+      status: New status for 'set_status' action
 
     Returns:
       Confirmation or the facts list
     """
+    VALID_STATUSES = {"extracted", "cross_checked", "verified", "disputed", "superseded"}
+
     if action == "add":
       if not category or not fact:
         return "error: category and fact are required for 'add'"
       import time
       entry = {
+          "id": len(self.facts_ledger),
           "category": category,
           "fact": fact,
           "timestamp": time.time(),
@@ -1350,16 +1367,26 @@ except Exception as e:
           "page": page or None,
           "confidence": confidence,
           "fact_type": fact_type,
-          "status": "unverified",
+          "status": "extracted",
           "value": value,
           "unit": unit or None,
           "quantity": quantity or None,
           "revision": revision or None,
       }
+      # Check for revision conflicts: same quantity, different revision
+      if quantity and revision:
+        for existing in self.facts_ledger:
+          if (existing.get("quantity") == quantity
+              and existing.get("revision")
+              and existing["revision"] != revision
+              and existing.get("status") not in ("superseded", "disputed")):
+            existing["status"] = "superseded"
+            existing["superseded_by"] = f"rev:{revision}"
       self.facts_ledger.append(entry)
       prov = f" (src: {source_file}" + (f", p.{page}" if page else "") + ")" if source_file else ""
       qty_str = f" = {value} {unit}" if value is not None and unit else ""
-      return f"Recorded [{category}]: {fact}{qty_str}{prov} (total: {len(self.facts_ledger)} facts)"
+      rev_str = f" [rev: {revision}]" if revision else ""
+      return f"Recorded [{category}] id={entry['id']}: {fact}{qty_str}{prov}{rev_str} (status: extracted, total: {len(self.facts_ledger)} facts)"
     elif action == "get":
       if not self.facts_ledger:
         return "Facts ledger is empty."
@@ -1377,13 +1404,31 @@ except Exception as e:
           if f.get("value") is not None:
             qty = f" = {f['value']} {f.get('unit', '')}"
           rev = f" [rev: {f['revision']}]" if f.get("revision") else ""
-          lines.append(f"  - {f['fact']}{qty}{prov}{rev}")
+          status = f" [{f.get('status', 'extracted').upper()}]"
+          lines.append(f"  - id={f.get('id', '?')}{status} {f['fact']}{qty}{prov}{rev}")
       return "\n".join(lines)
+    elif action in ("verify", "dispute", "supersede", "set_status"):
+      if fact_id is None:
+        return "error: fact_id is required for status updates"
+      if fact_id < 0 or fact_id >= len(self.facts_ledger):
+        return f"error: fact_id {fact_id} out of range (0-{len(self.facts_ledger) - 1})"
+      # Map action names to status names
+      ACTION_TO_STATUS = {
+          "verify": "verified",
+          "dispute": "disputed",
+          "supersede": "superseded",
+      }
+      new_status = status if action == "set_status" else ACTION_TO_STATUS[action]
+      if new_status not in VALID_STATUSES:
+        return f"error: invalid status '{new_status}'. Valid: {', '.join(VALID_STATUSES)}"
+      self.facts_ledger[fact_id]["status"] = new_status
+      self.facts_ledger[fact_id]["status_timestamp"] = __import__("time").time()
+      return f"Fact id={fact_id} status updated to {new_status.upper()}"
     elif action == "clear":
       count = len(self.facts_ledger)
       self.facts_ledger.clear()
       return f"Cleared {count} facts from ledger."
-    return f"error: unknown action '{action}'. Use 'add', 'get', or 'clear'."
+    return f"error: unknown action '{action}'. Use 'add', 'get', 'clear', 'verify', 'dispute', 'supersede', or 'set_status'."
 
   async def connect_mcp(self) -> str:
     """Connects to MCP servers. Returns system-prompt section."""
