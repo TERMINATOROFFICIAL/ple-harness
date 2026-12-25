@@ -973,6 +973,24 @@ class RoleAgent:
           # serialized. Command-text-based write detection is bypassable
           # (e.g., python3 -c "...write_text()").
           other_calls.append((orig_idx, call, args))
+        elif name == "mcp_call" and isinstance(args, dict):
+          # mcp_call wrapper: check the wrapped tool's readOnlyHint
+          wrapped_name = str(args.get("tool", ""))
+          if wrapped_name in self.shared.mcp_tools:
+            _, tool_spec = self.shared.mcp_tools[wrapped_name]
+            if self.shared.is_mcp_read_only(wrapped_name, tool_spec):
+              read_calls.append((orig_idx, call, args))
+            else:
+              other_calls.append((orig_idx, call, args))  # mutating MCP: serialize
+          else:
+            read_calls.append((orig_idx, call, args))  # unknown tool, allow
+        elif name in self.shared.mcp_tools:
+          # Direct MCP tool call: check readOnlyHint
+          _, tool_spec = self.shared.mcp_tools[name]
+          if self.shared.is_mcp_read_only(name, tool_spec):
+            read_calls.append((orig_idx, call, args))
+          else:
+            other_calls.append((orig_idx, call, args))  # mutating MCP: serialize
         else:
           read_calls.append((orig_idx, call, args))
 
@@ -1279,6 +1297,8 @@ try:
         min_x = min_y = min_z = float('inf')
         max_x = max_y = max_z = float('-inf')
         count = 0
+        failed = 0
+        total = len(ifc.by_type('IfcProduct'))
         for p in ifc.by_type('IfcProduct'):
             try:
                 shape = ifcopenshell.geom.create_shape(settings, p)
@@ -1288,14 +1308,20 @@ try:
                     min_y = min(min_y, y); max_y = max(max_y, y)
                     min_z = min(min_z, z); max_z = max(max_z, z)
                 count += 1
-            except Exception:
-                pass
+            except Exception as e:
+                failed += 1
         if count == 0:
-            print(json.dumps({'error': 'No geometry found in IFC model'}))
+            print(json.dumps({'error': f'No geometry found in IFC model ({total} products, all failed)'}))
             sys.exit(1)
-        print(json.dumps({'min': [min_x, min_y, min_z], 'max': [max_x, max_y, max_z], 'products_with_geometry': count}))
+        result = {'min': [min_x, min_y, min_z], 'max': [max_x, max_y, max_z],
+                  'products_with_geometry': count, 'products_total': total,
+                  'products_failed': failed}
+        if failed > 0:
+            result['warning'] = f'{failed}/{total} products had geometry extraction errors — bounds may be incomplete'
+        print(json.dumps(result))
     elif check == 'validate':
-        # Structural validation: check schema, entity counts, key relationships
+        # Structural validation: check schema, entity counts, spatial
+        # relationships, and orphaned products
         issues = []
         schema = ifc.schema
         products = ifc.by_type('IfcProduct')
@@ -1309,11 +1335,34 @@ try:
             issues.append('No IfcSite (project has no spatial structure)')
         if len(buildings) == 0 and len(sites) > 0:
             issues.append('IfcSite exists but no IfcBuilding')
-        # Check for orphaned products (not in any spatial container)
+        # Check for orphaned products: products not contained in any
+        # spatial structure (IfcSite/IfcBuilding/IfcBuildingStorey)
+        spatial_containers = set()
+        for container_type in ('IfcSite', 'IfcBuilding', 'IfcBuildingStorey'):
+            for c in ifc.by_type(container_type):
+                spatial_containers.add(c.id())
+        orphaned = 0
+        for p in products:
+            # Check if product has a ContainedInStructure relationship
+            contained = False
+            for rel in getattr(p, 'ContainedInStructure', []) or []:
+                contained = True
+                break
+            # Also check if product is referenced by a spatial container
+            if not contained:
+                for rel in ifc.by_type('IfcRelContainedInSpatialStructure'):
+                    if p in getattr(rel, 'RelatedElements', []):
+                        contained = True
+                        break
+            if not contained and len(spatial_containers) > 0:
+                orphaned += 1
+        if orphaned > 0:
+            issues.append(f'{orphaned} products not contained in any spatial structure')
         status = 'PASS' if len(issues) == 0 else 'FAIL'
         print(json.dumps({'status': status, 'schema': schema,
                           'products': len(products), 'sites': len(sites),
                           'buildings': len(buildings), 'storeys': len(storeys),
+                          'orphaned_products': orphaned,
                           'issues': issues}))
 except ImportError:
     print(json.dumps({'error': 'ifcopenshell not installed in task container'}))
