@@ -266,6 +266,8 @@ DOC_TOOLS = [
         path={"type": "string", "description": "Path to the image file or PDF"},
         page={"type": "integer", "description": "For PDFs: page number to OCR (1-indexed, default 1)"},
         lang={"type": "string", "description": "OCR language (default 'eng')"},
+        dpi={"type": "integer", "description": "For PDFs: rendering DPI before OCR (default 200)"},
+        region={"type": "string", "description": "Optional crop: PDF points 'x0,y0,x1,y1' for PDFs, pixels for images"},
     ),
     tool(
         "facts_ledger",
@@ -295,9 +297,17 @@ DOC_TOOLS = [
             "type": "string",
             "description": "What is being measured (e.g., 'beam depth', 'span', 'load')",
         },
+        element={
+            "type": "string",
+            "description": "Physical element identity (e.g., 'Beam A', 'Grid C-4') for revision scoping",
+        },
+        location={
+            "type": "string",
+            "description": "Location within the element or project (e.g., 'Level 2', 'Zone B') for revision scoping",
+        },
         revision={
             "type": "string",
-            "description": "Drawing/document revision (e.g., 'Rev C', '2024-01'). Adding a fact with the same quantity but a different revision marks the old one as superseded.",
+            "description": "Drawing/document revision (e.g., 'Rev C', '2024-01'). Automatic supersession requires matching document, element, location and quantity, plus a newer revision.",
         },
         source_file={
             "type": "string",
@@ -515,8 +525,6 @@ class RoleAgent:
     self.role = role
     self.system_template = system_template
     self.prompt_tokens = 0
-    # Model override per role. Verifier can use a different model than
-    # the worker for independent verification.
     self.model = model or (VERIFIER_MODEL if role == "verifier" else MODEL)
 
   async def setup(self, mcp_section, extra_user=""):
@@ -979,9 +987,6 @@ class RoleAgent:
         })
         continue
       nudges, head = 0, ""
-      # Execute tool calls with write-dependency awareness.
-      # Read-only calls run in parallel (max 8 concurrent).
-      # Write calls targeting the same file are serialized to prevent races.
       WRITE_TOOLS = {"write_file", "edit_file"}
 
       def _write_target(name, args):
@@ -992,70 +997,63 @@ class RoleAgent:
           return args.get("path", "")
         return None
 
-      # Partition indexed calls into dependency groups:
-      # - Group 0: all read-only calls (run in parallel)
-      # - Subsequent groups: write calls, grouped by target path
-      # Calls within a group run in parallel; groups run sequentially.
       indexed_calls = list(enumerate(zip(reply.calls.values(), arguments)))
-      read_calls = []  # (orig_idx, call, args)
-      write_groups: dict[str, list] = {}  # normalized_target_path -> [(orig_idx, call, args)]
-      other_calls = []  # bash (always mutating), MCP, etc.
+      batches = []
+      current_kind = None
+      current_items = []
 
       def _normalize_path(p: str) -> str:
         """Normalizes a path for grouping: resolves ./, ../, and absolute forms."""
         if not p:
           return p
-        # Resolve to absolute path within workdir, then make relative
-        abs_p = self.shared.path(p)
-        workdir = self.shared.path(".")
-        if abs_p.startswith(workdir):
-          return abs_p[len(workdir):].lstrip("/")
+        abs_p = posixpath.normpath(self.shared.path(p))
+        workdir = posixpath.normpath(self.shared.path("."))
+        if abs_p == workdir:
+          return "."
+        prefix = workdir.rstrip("/") + "/"
+        if abs_p.startswith(prefix):
+          return abs_p[len(prefix):]
         return abs_p
+
+      def flush_batch():
+        nonlocal current_kind, current_items
+        if current_items:
+          batches.append((current_kind, current_items))
+        current_kind, current_items = None, []
 
       for orig_idx, (call, args) in indexed_calls:
         name = call["name"]
-        target = _write_target(name, args)
-        if target:
-          # Normalize path before grouping to handle aliasing
-          write_groups.setdefault(_normalize_path(target), []).append((orig_idx, call, args))
-        elif name in WRITE_TOOLS:
-          other_calls.append((orig_idx, call, args))
+        kind = "read"
+        target = None
+        if name in WRITE_TOOLS:
+          target = _write_target(name, args)
+          if target:
+            kind = "write"
+            target = _normalize_path(target)
+          else:
+            kind = "barrier"
         elif name == "bash":
-          # ALL bash commands are treated as potentially mutating and are
-          # serialized. Command-text-based write detection is bypassable
-          # (e.g., python3 -c "...write_text()").
-          other_calls.append((orig_idx, call, args))
+          kind = "barrier"
         elif name == "mcp_call" and isinstance(args, dict):
-          # mcp_call wrapper: check the wrapped tool's readOnlyHint
           wrapped_name = str(args.get("tool", ""))
           if wrapped_name in self.shared.mcp_tools:
             _, tool_spec = self.shared.mcp_tools[wrapped_name]
-            if self.shared.is_mcp_read_only(wrapped_name, tool_spec):
-              read_calls.append((orig_idx, call, args))
-            else:
-              other_calls.append((orig_idx, call, args))  # mutating MCP: serialize
+            kind = "read" if self.shared.is_mcp_read_only(wrapped_name, tool_spec) else "barrier"
           else:
-            read_calls.append((orig_idx, call, args))  # unknown tool, allow
+            kind = "barrier"
         elif name in self.shared.mcp_tools:
-          # Direct MCP tool call: check readOnlyHint
           _, tool_spec = self.shared.mcp_tools[name]
-          if self.shared.is_mcp_read_only(name, tool_spec):
-            read_calls.append((orig_idx, call, args))
-          else:
-            other_calls.append((orig_idx, call, args))  # mutating MCP: serialize
-        else:
-          read_calls.append((orig_idx, call, args))
+          kind = "read" if self.shared.is_mcp_read_only(name, tool_spec) else "barrier"
 
-      # Build execution plan: (group, parallel_flag)
-      # - Read groups: parallel=True (run concurrently via asyncio.gather)
-      # - Write groups: parallel=False (run sequentially, same target file)
-      # - Other calls: parallel=False (single call per group, sequential)
-      execution_plan = []
-      if read_calls:
-        execution_plan.append((read_calls, True))
-      for target, group in write_groups.items():
-        execution_plan.append((group, False))  # same-file writes: sequential
-      execution_plan.extend([([c], False) for c in other_calls])
+        if kind == "barrier":
+          flush_batch()
+          batches.append(("barrier", [(orig_idx, call, args, None)]))
+        else:
+          if current_kind != kind:
+            flush_batch()
+            current_kind = kind
+          current_items.append((orig_idx, call, args, target))
+      flush_batch()
 
       semaphore = asyncio.Semaphore(8)
 
@@ -1096,28 +1094,38 @@ class RoleAgent:
             return ({"role": "tool", "tool_call_id": call_id, "content": result["content"]}, None)
           return ({"role": "tool", "tool_call_id": call_id, "content": result}, None)
 
-      # Execute each group; within a group, run in parallel only if marked.
-      # Write groups targeting the same file MUST run sequentially.
       all_results = {}  # orig_idx -> result
       base_idx = len(self.messages)
-      for group, parallel in execution_plan:
-        if parallel and len(group) > 1:
-          # Read-only group: run concurrently
-          tasks = [
-              execute_call(call, args, base_idx + orig_idx)
-              for orig_idx, call, args in group
-          ]
-          group_results = await asyncio.gather(*tasks, return_exceptions=True)
-          for (orig_idx, call, args), result in zip(group, group_results):
-            all_results[orig_idx] = result
+
+      async def run_one(orig_idx, call, args):
+        try:
+          result = await execute_call(call, args, base_idx + orig_idx)
+        except Exception as e:
+          result = e
+        all_results[orig_idx] = result
+
+      async def execute_batch(kind, items):
+        if kind == "read":
+          await asyncio.gather(*(
+              run_one(orig_idx, call, args)
+              for orig_idx, call, args, _ in items
+          ))
+        elif kind == "write":
+          groups = {}
+          for item in items:
+            groups.setdefault(item[3], []).append(item)
+
+          async def run_group(group):
+            for orig_idx, call, args, _ in group:
+              await run_one(orig_idx, call, args)
+
+          await asyncio.gather(*(run_group(group) for group in groups.values()))
         else:
-          # Sequential: write group (same target) or single call
-          for orig_idx, call, args in group:
-            try:
-              result = await execute_call(call, args, base_idx + orig_idx)
-            except Exception as e:
-              result = e
-            all_results[orig_idx] = result
+          orig_idx, call, args, _ = items[0]
+          await run_one(orig_idx, call, args)
+
+      for kind, items in batches:
+        await execute_batch(kind, items)
 
       # Reassemble results in original call order
       results = [all_results[i] for i in range(len(indexed_calls))]
@@ -1197,10 +1205,10 @@ class SharedState:
     The caller must treat a snapshot failure as a blocking condition.
     """
     result = await self.session.exec(
-        f"cd {shlex.quote(self.path('.'))} && find . -type f -exec sha256sum {{}} + 2>/dev/null",
+        f"cd {shlex.quote(self.path('.'))} && {{ find . -type f -exec sha256sum {{}} +; "
+        "find . -type l -printf 'SYMLINK %p -> %l\\n'; } 2>/dev/null",
         timeout_sec=60,
     )
-    # Check for truncation or failure
     if result.get("timed_out"):
       return None, "snapshot timed out"
     if result.get("truncated"):
@@ -1212,9 +1220,23 @@ class SharedState:
       line = line.strip()
       if not line:
         continue
-      parts = line.split(None, 1)
-      if len(parts) == 2:
-        checksums[parts[1].lstrip("./")] = parts[0]
+      if line.startswith("SYMLINK "):
+        path, sep, target = line[len("SYMLINK "):].rpartition(" -> ")
+        if not sep:
+          return None, "snapshot output malformed: symlink entry"
+      else:
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+          return None, "snapshot output malformed: checksum entry"
+        path, target = parts[1], parts[0]
+        if not target:
+          return None, "snapshot output malformed: empty checksum"
+        target = f"file:{target}"
+      if path.startswith("./"):
+        path = path[2:]
+      if path in checksums:
+        return None, f"snapshot path collision: {path}"
+      checksums[path] = f"symlink:{target}" if line.startswith("SYMLINK ") else target
     return checksums, None
 
   async def verify_checksums_unchanged(self, before: dict[str, str]) -> str | None:
@@ -1319,6 +1341,7 @@ try:
         n_fixes = len(auditor.fixes)
         status = 'PASS' if n_errors == 0 else 'FAIL'
         print(json.dumps({'status': status, 'errors': n_errors, 'fixes': n_fixes,
+                          'validation_scope': 'file_integrity_only_not_engineering_compliance',
                           'error_details': [str(e) for e in auditor.errors[:5]]}))
 except ImportError:
     print(json.dumps({'error': 'ezdxf not installed in task container'}))
@@ -1350,6 +1373,7 @@ try:
         max_x = max_y = max_z = float('-inf')
         count = 0
         failed = 0
+        geometry_errors = []
         total = len(ifc.by_type('IfcProduct'))
         for p in ifc.by_type('IfcProduct'):
             try:
@@ -1362,12 +1386,15 @@ try:
                 count += 1
             except Exception as e:
                 failed += 1
+                if len(geometry_errors) < 10:
+                    geometry_errors.append({'id': p.id(), 'type': p.is_a(), 'error': str(e)})
         if count == 0:
             print(json.dumps({'error': f'No geometry found in IFC model ({total} products, all failed)'}))
             sys.exit(1)
         result = {'min': [min_x, min_y, min_z], 'max': [max_x, max_y, max_z],
                   'products_with_geometry': count, 'products_total': total,
-                  'products_failed': failed}
+                  'products_failed': failed, 'geometry_errors': geometry_errors,
+                  'validation_scope': 'geometry_bounds_only_not_engineering_compliance'}
         if failed > 0:
             result['warning'] = f'{failed}/{total} products had geometry extraction errors — bounds may be incomplete'
         print(json.dumps(result))
@@ -1387,27 +1414,12 @@ try:
             issues.append('No IfcSite (project has no spatial structure)')
         if len(buildings) == 0 and len(sites) > 0:
             issues.append('IfcSite exists but no IfcBuilding')
-        # Check for orphaned products: products not contained in any
-        # spatial structure (IfcSite/IfcBuilding/IfcBuildingStorey)
-        spatial_containers = set()
-        for container_type in ('IfcSite', 'IfcBuilding', 'IfcBuildingStorey'):
-            for c in ifc.by_type(container_type):
-                spatial_containers.add(c.id())
-        orphaned = 0
-        for p in products:
-            # Check if product has a ContainedInStructure relationship
-            contained = False
-            for rel in getattr(p, 'ContainedInStructure', []) or []:
-                contained = True
-                break
-            # Also check if product is referenced by a spatial container
-            if not contained:
-                for rel in ifc.by_type('IfcRelContainedInSpatialStructure'):
-                    if p in getattr(rel, 'RelatedElements', []):
-                        contained = True
-                        break
-            if not contained and len(spatial_containers) > 0:
-                orphaned += 1
+        contained_ids = set()
+        for rel in ifc.by_type('IfcRelContainedInSpatialStructure'):
+            for element in getattr(rel, 'RelatedElements', []) or []:
+                contained_ids.add(element.id())
+        structural_products = [p for p in products if not p.is_a('IfcSpatialStructureElement')]
+        orphaned = sum(1 for p in structural_products if p.id() not in contained_ids)
         if orphaned > 0:
             issues.append(f'{orphaned} products not contained in any spatial structure')
         status = 'PASS' if len(issues) == 0 else 'FAIL'
@@ -1415,6 +1427,7 @@ try:
                           'products': len(products), 'sites': len(sites),
                           'buildings': len(buildings), 'storeys': len(storeys),
                           'orphaned_products': orphaned,
+                          'validation_scope': 'structural_file_integrity_only_not_engineering_compliance',
                           'issues': issues}))
 except ImportError:
     print(json.dumps({'error': 'ifcopenshell not installed in task container'}))
@@ -1440,8 +1453,8 @@ except Exception as e:
       self, action: str, category: str = "", fact: str = "",
       source_file: str = "", page: str = "", confidence: str = "medium",
       fact_type: str = "input", value: float | None = None,
-      unit: str = "", quantity: str = "", revision: str = "",
-      fact_id: int | None = None, status: str = "", evidence: str = "",
+      unit: str = "", quantity: str = "", element: str = "", location: str = "",
+      revision: str = "", fact_id: int | None = None, status: str = "", evidence: str = "",
   ) -> str:
     """Records or retrieves engineering facts with provenance and typed quantities.
 
@@ -1459,6 +1472,8 @@ except Exception as e:
       value: Numeric value (optional)
       unit: Unit of measurement (optional)
       quantity: What is being measured (optional)
+      element: Physical element identity for revision scoping (optional)
+      location: Location within the element or project for revision scoping (optional)
       revision: Drawing/document revision (optional)
       fact_id: Index of fact to update (for verify/dispute/supersede/set_status)
       status: New status for 'set_status' action
@@ -1469,6 +1484,19 @@ except Exception as e:
       Confirmation or the facts list
     """
     VALID_STATUSES = {"extracted", "cross_checked", "verified", "disputed", "superseded"}
+
+    def revision_key(rev):
+      text = str(rev or "").strip().lower()
+      match = re.fullmatch(r"(?:rev|revision|r)\s*([a-z]+)", text)
+      if match:
+        return ("alpha", match.group(1))
+      match = re.fullmatch(r"(?:rev|revision|r)?\s*v?(\d+(?:\.\d+)*)", text)
+      if match:
+        return ("number", tuple(int(part) for part in match.group(1).split(".")))
+      match = re.fullmatch(r"(\d{4})-(\d{1,2})(?:-(\d{1,2}))?", text)
+      if match:
+        return ("date", (int(match.group(1)), int(match.group(2)), int(match.group(3) or 1)))
+      return None
 
     if action == "add":
       if not category or not fact:
@@ -1487,25 +1515,55 @@ except Exception as e:
           "value": value,
           "unit": unit or None,
           "quantity": quantity or None,
+          "element": element or None,
+          "location": location or None,
           "revision": revision or None,
       }
-      # Check for revision conflicts: same source_file AND same quantity,
-      # different revision. Scoped to the same document to avoid
-      # superseding unrelated facts (e.g., Beam A span vs Beam B span).
-      if quantity and revision and source_file:
-        for existing in self.facts_ledger:
-          if (existing.get("source_file") == source_file
-              and existing.get("quantity") == quantity
-              and existing.get("revision")
-              and existing["revision"] != revision
-              and existing.get("status") not in ("superseded", "disputed")):
-            existing["status"] = "superseded"
-            existing["superseded_by"] = f"rev:{revision}"
+      if quantity and revision and source_file and element and location:
+        candidates = [
+            existing for existing in self.facts_ledger
+            if existing.get("source_file") == source_file
+            and existing.get("page") == (page or None)
+            and existing.get("element") == element
+            and existing.get("location") == location
+            and existing.get("quantity") == quantity
+            and existing.get("revision")
+            and existing["revision"] != revision
+            and existing.get("status") not in ("superseded", "disputed")
+        ]
+        new_key = revision_key(revision)
+        candidate_keys = [revision_key(existing["revision"]) for existing in candidates]
+        comparable = new_key is not None and all(
+            key is not None and key[0] == new_key[0] for key in candidate_keys
+        )
+        if candidates and comparable:
+          latest = max(candidates, key=lambda existing: revision_key(existing["revision"]))
+          latest_key = revision_key(latest["revision"])
+          if new_key > latest_key:
+            for existing in candidates:
+              existing["status"] = "superseded"
+              existing["superseded_by"] = f"rev:{revision}"
+              existing["superseded_by_id"] = entry["id"]
+          else:
+            for existing, old_key in zip(candidates, candidate_keys):
+              if new_key > old_key:
+                existing["status"] = "superseded"
+                existing["superseded_by"] = f"rev:{revision}"
+                existing["superseded_by_id"] = entry["id"]
+            if new_key < latest_key:
+              entry["status"] = "superseded"
+              entry["superseded_by"] = f"rev:{latest['revision']}"
+              entry["superseded_by_id"] = latest["id"]
+        elif candidates:
+          for existing in candidates:
+            entry.setdefault("conflict_with", []).append(existing["id"])
+            existing.setdefault("conflict_with", []).append(entry["id"])
       self.facts_ledger.append(entry)
       prov = f" (src: {source_file}" + (f", p.{page}" if page else "") + ")" if source_file else ""
       qty_str = f" = {value} {unit}" if value is not None and unit else ""
       rev_str = f" [rev: {revision}]" if revision else ""
-      return f"Recorded [{category}] id={entry['id']}: {fact}{qty_str}{prov}{rev_str} (status: extracted, total: {len(self.facts_ledger)} facts)"
+      superseded_note = f", superseded_by: {entry['superseded_by']}" if entry.get("superseded_by") else ""
+      return f"Recorded [{category}] id={entry['id']}: {fact}{qty_str}{prov}{rev_str} (status: {entry['status']}{superseded_note}, total: {len(self.facts_ledger)} facts)"
     elif action == "get":
       if not self.facts_ledger:
         return "Facts ledger is empty."
@@ -1899,6 +1957,12 @@ except Exception as e:
     """
     full_path = self.path(path)
     try:
+      page = int(page)
+      dpi = int(dpi)
+      if max_width is not None:
+        max_width = int(max_width)
+      if max_height is not None:
+        max_height = int(max_height)
       # Check file type
       result = await self.session.exec(f"file {shlex.quote(full_path)}")
       file_info = result.get("output", "")
@@ -1933,10 +1997,10 @@ except Exception as e:
             "    img_bytes = pix.tobytes('png'); "
             "print(base64.b64encode(img_bytes).decode())"
         )
-        region_json = json.dumps(region) if region else "null"
-        mw_json = json.dumps(max_width) if max_width else "null"
-        mh_json = json.dumps(max_height) if max_height else "null"
-        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} {dpi} {shlex.quote(region_json)} {shlex.quote(mw_json)} {shlex.quote(mh_json)}"
+        region_arg = region or "null"
+        mw_arg = str(max_width) if max_width is not None else "null"
+        mh_arg = str(max_height) if max_height is not None else "null"
+        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} {dpi} {shlex.quote(region_arg)} {shlex.quote(mw_arg)} {shlex.quote(mh_arg)}"
         result = await self.session.exec(cmd, timeout_sec=60)
         b64 = result.get("output", "").strip()
         # Check truncation — base64 image data must not be transported through
@@ -1956,17 +2020,36 @@ except Exception as e:
           # Fallback: pdftoppm (poppler-utils) renders PDF pages to PNG
           quoted = shlex.quote(full_path)
           tmp_out = f"/tmp/pdf_render_{page}_{os.urandom(4).hex()}"
+          crop_args = ""
+          if region:
+            try:
+              x0, y0, x1, y1 = [float(v) for v in region.split(",")]
+              if x1 <= x0 or y1 <= y0:
+                raise ValueError
+            except ValueError:
+              return "error: region must be 'x0,y0,x1,y1' with x1>x0 and y1>y0"
+            scale = dpi / 72
+            crop_args = (
+                f"-x {int(x0 * scale)} -y {int(y0 * scale)} "
+                f"-W {max(1, int((x1 - x0) * scale))} -H {max(1, int((y1 - y0) * scale))} "
+            )
+          scale_args = ""
+          if max_width is not None:
+            scale_args += f" -scale-to-x {max_width}"
+          if max_height is not None:
+            scale_args += f" -scale-to-y {max_height}"
           fb = await self.session.exec(
-              f"pdftoppm -f {page} -l {page} -r {dpi} -png -singlefile {quoted} {shlex.quote(tmp_out)} 2>/dev/null && base64 -w0 {shlex.quote(tmp_out + '.png')} && rm -f {shlex.quote(tmp_out + '.png')}",
+              f"pdftoppm -f {page} -l {page} -r {dpi} -png -singlefile {crop_args}{scale_args} {quoted} {shlex.quote(tmp_out)} 2>/dev/null && base64 -w0 {shlex.quote(tmp_out + '.png')} && rm -f {shlex.quote(tmp_out + '.png')}",
               timeout_sec=60,
           )
           if fb.get("truncated"):
             return "error: Rendered image exceeds the output size limit and was truncated (pdftoppm fallback)."
           if fb.get("exit_code") == 0 and fb.get("output", "").strip():
+            region_desc = f", region={region}" if region else ""
             return {
                 "_image_b64": fb["output"].strip(),
                 "mime": "image/png",
-                "text": f"Rendered PDF page {page} of {path} (150 DPI, via pdftoppm). Image follows.",
+                "text": f"Rendered PDF page {page} of {path} ({dpi} DPI{region_desc}, via pdftoppm). Image follows.",
             }
           return "error: neither PyMuPDF nor pdftoppm is available in the task container. Cannot render PDF pages."
         return f"Could not render PDF page {page}. Error: {output or 'Unknown'}"
@@ -2021,30 +2104,29 @@ except Exception as e:
     except Exception as exc:
       return f"error viewing image: {type(exc).__name__}: {exc}"
 
-  async def read_image_ocr(self, path: str, page: int = 1, lang: str = "eng") -> str:
+  async def read_image_ocr(self, path: str, page: int = 1, lang: str = "eng",
+                           dpi: int = 200, region: str | None = None) -> str:
     """Extracts text from a scanned image or PDF page using Tesseract OCR.
-
-    Runs tesseract in the task container. For PDFs, renders the page first.
 
     Args:
       path: Path to image file or PDF
       page: For PDFs, page number to OCR (1-indexed)
       lang: OCR language (default 'eng')
+      dpi: For PDFs, rendering DPI before OCR (default 200)
+      region: Optional crop in PDF points for PDFs or pixels for images
 
     Returns:
-      Extracted text or error message
+      Extracted text, NOT_VERIFIED for incomplete OCR, or an error message
     """
     full_path = self.path(path)
     try:
-      # Check if tesseract is available
+      page = int(page)
+      dpi = int(dpi)
       check = await self.session.exec("which tesseract", timeout_sec=10)
       if check.get("exit_code") != 0:
         return "error: tesseract is not installed in the task container. Install with: apt-get install tesseract-ocr"
 
       if ".pdf" in full_path.lower():
-        # Render PDF page to image using PyMuPDF, then OCR
-        # Uses sys.argv to avoid Python source injection
-        # Uses unique temp file to avoid race conditions with parallel calls
         import uuid
         tmp_file = f"/tmp/ocr_{uuid.uuid4().hex[:8]}.png"
         script = (
@@ -2052,19 +2134,46 @@ except Exception as e:
             "import fitz; "
             "doc = fitz.open(sys.argv[1]); "
             "page = doc[int(sys.argv[2]) - 1]; "
-            "pix = page.get_pixmap(dpi=200); "
-            f"pix.save('{tmp_file}')"
+            "dpi = int(sys.argv[3]); "
+            "region = sys.argv[4]; "
+            "clip = None; "
+            "if region and region != 'null':\n"
+            "    x0, y0, x1, y1 = [float(v) for v in region.split(',')];\n"
+            "    clip = fitz.Rect(x0, y0, x1, y1);\n"
+            "pix = page.get_pixmap(dpi=dpi, clip=clip); "
+            "pix.save(sys.argv[5])"
         )
-        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} && tesseract {tmp_file} stdout -l {shlex.quote(lang)} 2>/dev/null; rm -f {tmp_file}"
+        region_arg = region or "null"
+        cmd = (
+            f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} {dpi} "
+            f"{shlex.quote(region_arg)} {shlex.quote(tmp_file)} && "
+            f"tesseract {shlex.quote(tmp_file)} stdout -l {shlex.quote(lang)} 2>/dev/null; "
+            f"status=$?; rm -f {shlex.quote(tmp_file)}; exit $status"
+        )
+      elif region:
+        import uuid
+        tmp_file = f"/tmp/ocr_{uuid.uuid4().hex[:8]}.png"
+        script = (
+            "import sys; "
+            "from PIL import Image; "
+            "img = Image.open(sys.argv[1]); "
+            "box = tuple(int(v) for v in sys.argv[2].split(','));\n"
+            "if len(box) != 4 or box[2] <= box[0] or box[3] <= box[1]: raise ValueError('invalid crop');\n"
+            "img.crop(box).save(sys.argv[3])"
+        )
+        cmd = (
+            f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(region)} "
+            f"{shlex.quote(tmp_file)} && tesseract {shlex.quote(tmp_file)} stdout -l {shlex.quote(lang)} 2>/dev/null; "
+            f"status=$?; rm -f {shlex.quote(tmp_file)}; exit $status"
+        )
       else:
-        # Direct image OCR
         cmd = f"tesseract {shlex.quote(full_path)} stdout -l {shlex.quote(lang)} 2>/dev/null"
 
       result = await self.session.exec(cmd, timeout_sec=120)
       if result.get("truncated"):
-        return ("error: OCR output was truncated by the output size limit. "
+        return ("NOT_VERIFIED: OCR output was truncated by the output size limit. "
                 "The extracted text is incomplete — the middle portion was omitted. "
-                "Try OCR on specific regions or smaller page sections.")
+                "Retry with a bounded region or smaller page section.")
       if result.get("exit_code") == 0:
         return result.get("output", "(no text extracted)") or "(no text extracted - image may be blank or too low resolution)"
       return f"error: OCR failed: {result.get('output', 'Unknown error')}"
@@ -2632,7 +2741,7 @@ async def solve(session: taskbridge.Session) -> str:
   # Append verification status to final message
   final = summary or session.final_message or "Task completed."
   status_labels = {
-      "VERIFIED": "✅ VERIFIED: All deliverables passed independent review.",
+      "VERIFIED": "✅ VERIFIED: All deliverables passed separate-role review.",
       "GAPS_FOUND": "⚠️ GAPS FOUND: Verification identified issues that may need attention.",
       "NOT_VERIFIED_TIMEOUT": "⏱️ NOT VERIFIED: Time expired before verification could complete.",
       "NOT_VERIFIED": "❓ NOT VERIFIED: Verification was not completed.",

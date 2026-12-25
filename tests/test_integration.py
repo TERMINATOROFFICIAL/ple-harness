@@ -212,7 +212,7 @@ def test_facts_ledger_full_lifecycle():
   result = run(shared.facts_ledger_tool(
       "add", category="measurement", fact="beam depth = 450 mm",
       quantity="beam depth", value=450, unit="mm",
-      source_file="S-201.dxf", revision="Rev B"
+      source_file="S-201.dxf", element="Beam A", location="Level 2", revision="Rev B"
   ))
   assert "id=0" in result
   assert shared.facts_ledger[0]["status"] == "extracted"
@@ -227,7 +227,7 @@ def test_facts_ledger_full_lifecycle():
   result = run(shared.facts_ledger_tool(
       "add", category="measurement", fact="beam depth = 500 mm",
       quantity="beam depth", value=500, unit="mm",
-      source_file="S-201.dxf", revision="Rev C"
+      source_file="S-201.dxf", element="Beam A", location="Level 2", revision="Rev C"
   ))
   assert shared.facts_ledger[0]["status"] == "superseded"
   assert shared.facts_ledger[0]["superseded_by"] == "rev:Rev C"
@@ -263,6 +263,21 @@ def test_deliverable_checklist_union():
   assert "PASS: out/c.md" in result
   assert "PASS: out/a.md" in result
   assert "PASS: out/b.md" in result
+
+
+def test_planner_snapshot_failure_aborts_before_planner_starts():
+  session = MockSession()
+  with (
+      patch.object(
+          serve.SharedState, "snapshot_checksums",
+          new=AsyncMock(return_value=(None, "snapshot failed")),
+      ),
+      patch.object(serve, "RoleAgent", side_effect=AssertionError("planner started")) as role_agent,
+  ):
+    result = run(serve.solve(session))
+
+  assert "INTEGRITY ERROR" in result
+  role_agent.assert_not_called()
 
 
 if __name__ == "__main__":
