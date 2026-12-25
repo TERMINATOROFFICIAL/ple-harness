@@ -167,35 +167,29 @@ def test_marked_messages_format():
 
 
 def test_checksum_snapshot_flow():
-  """Tests the full checksum snapshot/verify flow used by planner/verifier."""
+  """Tests deliverable-scoped snapshot and verification."""
   session = MockSession()
   session.set_file("report.md", "original")
   session.set_file("data.txt", "data")
   shared = serve.SharedState(session)
 
-  # Snapshot before
-  before, err = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums(["report.md", "data.txt"]))
   assert err is None
   assert len(before) == 2
 
-  # No changes — verify passes
   result = run(shared.verify_checksums_unchanged(before))
   assert result is None
 
-  # Modify a file — verify detects it
   session.set_file("report.md", "modified")
   result = run(shared.verify_checksums_unchanged(before))
   assert result is not None
   assert "modified" in result
 
-  # Create a new file — verify detects it
-  session.set_file("report.md", "original")  # restore
+  session.set_file("report.md", "original")
   session.set_file("new_file.txt", "new")
   result = run(shared.verify_checksums_unchanged(before))
-  assert result is not None
-  assert "new file" in result
+  assert result is None
 
-  # Delete a file — verify detects it
   del session._files["new_file.txt"]
   del session._files["data.txt"]
   result = run(shared.verify_checksums_unchanged(before))
@@ -265,19 +259,85 @@ def test_deliverable_checklist_union():
   assert "PASS: out/b.md" in result
 
 
-def test_planner_snapshot_failure_aborts_before_planner_starts():
+def test_planner_does_not_abort_and_final_has_no_verification_suffix():
   session = MockSession()
+
+  class FakeRoleAgent:
+    instances = []
+
+    def __init__(self, session, shared, role_tools, system_template, read_only=False, role="worker", model=None):
+      self.session = session
+      self.shared = shared
+      self.role = role
+      self.messages = []
+      FakeRoleAgent.instances.append(self)
+
+    async def setup(self, *args, **kwargs):
+      pass
+
+    async def run(self, until, final=False):
+      if self.role == "planner":
+        return "plan"
+      if self.role == "worker":
+        return "summary"
+      return "PASS"
+
   with (
+      patch.object(serve, "RoleAgent", FakeRoleAgent),
       patch.object(
           serve.SharedState, "snapshot_checksums",
-          new=AsyncMock(return_value=(None, "snapshot failed")),
-      ),
-      patch.object(serve, "RoleAgent", side_effect=AssertionError("planner started")) as role_agent,
+          new=AsyncMock(return_value=({}, None)),
+      ) as snapshot,
   ):
     result = run(serve.solve(session))
 
-  assert "INTEGRITY ERROR" in result
-  role_agent.assert_not_called()
+  assert result == "summary"
+  assert [agent.role for agent in FakeRoleAgent.instances] == ["planner", "worker", "verifier"]
+  assert snapshot.call_count == 1
+  assert "VERIFIED" not in result
+  assert "verification_status=VERIFIED" in session._logs
+
+
+def test_verifier_integrity_warning_allows_fix_round():
+  session = MockSession()
+  worker_calls = []
+
+  class FakeRoleAgent:
+    def __init__(self, session, shared, role_tools, system_template, read_only=False, role="worker", model=None):
+      self.shared = shared
+      self.role = role
+      self.messages = []
+
+    async def setup(self, *args, **kwargs):
+      pass
+
+    async def run(self, until, final=False):
+      if self.role == "planner":
+        self.shared.register_deliverable("out/report.md", "md")
+        return "plan"
+      if self.role == "worker":
+        worker_calls.append(1)
+        return "fixed" if len(worker_calls) > 1 else "summary"
+      return "PASS"
+
+  with (
+      patch.object(serve, "RoleAgent", FakeRoleAgent),
+      patch.object(serve, "MAX_FIX_ROUNDS", 1),
+      patch.object(
+          serve.SharedState, "snapshot_checksums",
+          new=AsyncMock(side_effect=[
+              ({"out/report.md": "old"}, None),
+              ({"out/report.md": "new"}, None),
+          ]),
+      ),
+  ):
+    result = run(serve.solve(session))
+
+  assert result == "fixed"
+  assert len(worker_calls) == 2
+  assert "verifier integrity warning" in "\n".join(session._logs)
+  assert "INTEGRITY VIOLATION" not in result
+  assert "verification_status=GAPS_FOUND" in session._logs
 
 
 if __name__ == "__main__":

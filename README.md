@@ -21,7 +21,7 @@ Three-role plan-verify loop:
       │                │                │
       │                ◀── Fix gaps ────┘ (up to 2 rounds)
       │
-      └──── Adaptive time budget: Plan 5–15%, Check 20–35% ────┘
+      └──── Fixed time budget: Plan 10%, Check 25% (pending calibration) ────┘
 ```
 
 ## Tools
@@ -74,12 +74,12 @@ Three-role plan-verify loop:
 - **Emergency mode** for oversized unread results and image payloads
 - **Retry with backoff** (5s → 120s)
 - **Fail-closed verification** (empty/timeout ≠ PASS)
-- **Planner/verifier integrity checking** — SHA-256 file checksums and symlink
-  targets are snapshotted before execution and verified unchanged afterward;
-  snapshot failure aborts planning or skips verification
+- **Deliverable integrity warnings** — one aggregate SHA-256 digest per
+  registered deliverable is compared before/after verification; snapshot or
+  modification warnings do not abort the task or skip fix rounds
 - **MCP readOnlyHint enforcement** — only tools explicitly marked
   read-only by the server run as reads; mutating and unknown MCP calls are barriers
-- **Adaptive time budgeting** based on weighted task-complexity analysis
+- **Fixed time budgeting** (10% planning, 25% checking) pending benchmark calibration
 - **MCP image passthrough** — images from MCP servers reach the model
 
 ## Facts Ledger
@@ -140,6 +140,7 @@ Configured for `google-cloud/gemini-4-hydrogen`. Can be switched to any
 Google-sponsored model by updating `model_api` in `submission.yaml`.
 The verifier is a separate role but uses the same model by default; setting
 `VERIFIER_MODEL` selects a different model only where the gateway permits it.
+Verification status is logged and is not appended to the graded final answer.
 
 ## Files
 
@@ -150,7 +151,7 @@ The verifier is a separate role but uses the same model by default; setting
 | `taskbridge.py` | Serve protocol implementation |
 | `requirements.txt` | Pinned dependencies (openai, websockets) |
 | `submission.yaml` | Model declaration and build configuration |
-| `tests/` | Unit test suite (102 tests) + integration tests (7 tests) |
+| `tests/` | Unit test suite (107 tests) + integration tests (8 tests) |
 | `experiments/` | Experiment tracking |
 
 ## Testing

@@ -61,15 +61,37 @@ class MockSession:
       return {"exit_code": 0, "output": f"{size}\n", "timed_out": False}
     if command.startswith("file ") or command.startswith("ls -la"):
       return {"exit_code": 0, "output": "test file: ASCII text\n", "timed_out": False}
-    if "find" in command and "sha256sum" in command:
+    if "hashlib" in command and "json.dumps" in command and "os.walk" in command:
       import hashlib
-      lines = []
-      for path, data in sorted(self._files.items()):
-        h = hashlib.sha256(data).hexdigest()
-        lines.append(f"{h} ./{path}")
-      for path, target in sorted(self._symlinks.items()):
-        lines.append(f"SYMLINK ./{path} -> {target}")
-      return {"exit_code": 0, "output": "\n".join(lines) + ("\n" if lines else ""), "timed_out": False, "truncated": False}
+      import shlex
+      requests = json.loads(shlex.split(command)[4])
+
+      def digest(path):
+        norm = self._normalize(path)
+        if norm in self._files:
+          return hashlib.sha256(self._files[norm]).hexdigest()
+        if norm in self._symlinks:
+          return "symlink:" + self._symlinks[norm]
+        prefix = norm.rstrip("/") + "/"
+        entries = [(p, data) for p, data in self._files.items() if p.startswith(prefix)]
+        links = [(p, target) for p, target in self._symlinks.items() if p.startswith(prefix)]
+        if not entries and not links:
+          return "missing"
+        h = hashlib.sha256()
+        for p, data in sorted(entries):
+          h.update(p.encode())
+          h.update(b"\0")
+          h.update(data)
+          h.update(b"\0")
+        for p, target in sorted(links):
+          h.update(p.encode())
+          h.update(b"\0symlink\0")
+          h.update(target.encode())
+          h.update(b"\0")
+        return h.hexdigest()
+
+      output = {path: digest(path) for path in requests}
+      return {"exit_code": 0, "output": json.dumps(output, sort_keys=True), "timed_out": False, "truncated": False}
     if "python3" in command:
       return {"exit_code": 0, "output": "42\n", "timed_out": False}
     if "pypdf" in command or "docx" in command or "openpyxl" in command:
@@ -773,38 +795,6 @@ def test_call_mcp_text_only_returns_string():
   assert "Hello from MCP" in result
 
 
-def test_estimate_complexity_simple_task():
-  """A short, simple instruction should get a low complexity score."""
-  complexity, debug = serve._estimate_complexity("Read the file and tell me the answer.")
-  assert complexity < 0.3, f"Simple task should have low complexity, got {complexity}"
-  assert debug["length"] > 0
-
-
-def test_estimate_complexity_complex_task():
-  """A long, structured instruction with multiple deliverables should score high."""
-  instruction = """Analyze the structural and civil engineering project.
-  Produce the following deliverables:
-  1. A structural calculation report in PDF format (report.pdf)
-  2. A spreadsheet with load calculations (calc.xlsx)
-  3. A drawing package in DXF format (drawing.dxf)
-  4. A foundation design memo (foundation.docx)
-  The beam, concrete, steel, and soil conditions must be considered.
-  IncludeHVAC and electrical cable specifications as well."""
-  complexity, debug = serve._estimate_complexity(instruction)
-  assert complexity > 0.5, f"Complex task should have high complexity, got {complexity}"
-  assert len(debug["extensions"]) >= 3, f"Should detect multiple extensions, got {debug['extensions']}"
-  assert debug["list_items"] >= 3, f"Should detect list items, got {debug['list_items']}"
-  assert debug["discipline_count"] >= 3, f"Should detect disciplines, got {debug['discipline_count']}"
-
-
-def test_estimate_complexity_generic_words_low_weight():
-  """Generic words like 'file' and 'document' should contribute little."""
-  with_generic = serve._estimate_complexity("Please process this file and document.")[0]
-  with_specific = serve._estimate_complexity("Produce a structural calculation report and drawing.")[0]
-  assert with_specific > with_generic, \
-      f"Specific terms should score higher: specific={with_specific}, generic={with_generic}"
-
-
 class FallbackMockSession(MockSession):
   """MockSession that simulates missing document libraries (ImportError)."""
 
@@ -949,21 +939,18 @@ def test_is_mcp_read_only_without_hint_blocked():
 
 
 def test_snapshot_and_verify_checksums():
-  """Checksum snapshot should detect file modifications."""
+  """Deliverable snapshot should detect file modifications."""
   session = MockSession()
   session.set_file("report.md", "original content")
   shared = serve.SharedState(session)
 
-  # Snapshot
-  before, err = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums(["report.md"]))
   assert err is None
   assert "report.md" in before
 
-  # No changes — should pass
   result = run(shared.verify_checksums_unchanged(before))
   assert result is None, f"Expected None for unchanged files, got: {result}"
 
-  # Modify the file
   session.set_file("report.md", "modified content")
   result = run(shared.verify_checksums_unchanged(before))
   assert result is not None
@@ -972,17 +959,16 @@ def test_snapshot_and_verify_checksums():
 
 
 def test_snapshot_detects_deletion():
-  """Checksum verification should detect deleted files."""
+  """Deliverable verification should detect deleted files."""
   session = MockSession()
   session.set_file("report.md", "content")
   session.set_file("other.txt", "other")
   shared = serve.SharedState(session)
 
-  before, err = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums(["report.md", "other.txt"]))
   assert err is None
   assert len(before) == 2
 
-  # Delete a file
   del session._files["report.md"]
   result = run(shared.verify_checksums_unchanged(before))
   assert result is not None
@@ -990,21 +976,32 @@ def test_snapshot_detects_deletion():
   assert "report.md" in result
 
 
-def test_snapshot_detects_new_file():
-  """Checksum verification should detect newly created files."""
+def test_snapshot_ignores_scratch_files_outside_deliverables():
   session = MockSession()
   session.set_file("report.md", "content")
   shared = serve.SharedState(session)
 
-  before, err = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums(["report.md"]))
   assert err is None
 
-  # Create a new file
   session.set_file("unexpected.txt", "new content")
   result = run(shared.verify_checksums_unchanged(before))
+  assert result is None
+
+
+def test_snapshot_detects_new_file_inside_deliverable_directory():
+  session = MockSession()
+  session.set_file("out/report.md", "content")
+  shared = serve.SharedState(session)
+
+  before, err = run(shared.snapshot_checksums(["out"]))
+  assert err is None
+
+  session.set_file("out/unexpected.txt", "new content")
+  result = run(shared.verify_checksums_unchanged(before))
   assert result is not None
-  assert "new file" in result
-  assert "unexpected.txt" in result
+  assert "modified" in result
+  assert "out" in result
 
 
 def test_planner_can_register_deliverable_verifier_cannot():
@@ -1633,7 +1630,7 @@ def test_snapshot_hidden_files_do_not_collide():
   session.set_file("env", "visible")
   shared = serve.SharedState(session)
 
-  before, err = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums([".env", "env"]))
   assert err is None
   assert ".env" in before
   assert "env" in before
@@ -1646,7 +1643,7 @@ def test_snapshot_detects_symlink_target_change():
   session.set_symlink("link.txt", "target.txt")
   shared = serve.SharedState(session)
 
-  before, err = run(shared.snapshot_checksums())
+  before, err = run(shared.snapshot_checksums(["link.txt"]))
   assert err is None
   assert before["link.txt"] == "symlink:target.txt"
 
@@ -1682,6 +1679,7 @@ def test_view_image_pdf_region_argument_is_not_json_quoted():
 
   assert isinstance(result, dict)
   parts = shlex.split(captured["command"])
+  compile(parts[2], "<pdf-render>", "exec")
   assert parts[5] == "300"
   assert parts[6] == "100,200,300,400"
   assert parts[7] == "800"
@@ -1747,6 +1745,7 @@ def test_read_image_ocr_pdf_region_and_render_failure():
   assert "render failed" in result
   assert "exit $status" in captured["command"]
   parts = shlex.split(captured["command"])
+  compile(parts[2], "<ocr-pdf>", "exec")
   assert parts[4] == "3"
   assert parts[5] == "300"
   assert parts[6] == "100,200,300,400"
@@ -1866,6 +1865,200 @@ def test_csv_validation_script_checks_late_rows():
 
   assert completed.returncode != 0
   assert "row 15" in completed.stdout
+
+
+def test_snapshot_large_project_is_scoped_and_compact():
+  import shlex
+
+  session = MockSession()
+  for index in range(1200):
+    session.set_file(f"out/file{index:04d}.txt", f"content{index}")
+  shared = serve.SharedState(session)
+  captured = {}
+  original_exec = session.exec
+
+  async def mock_exec(command, timeout_sec=120):
+    if "hashlib" in command and "os.walk" in command:
+      captured["command"] = command
+    return await original_exec(command, timeout_sec)
+
+  session.exec = mock_exec
+  before, err = run(shared.snapshot_checksums(["out"]))
+
+  assert err is None
+  assert set(before) == {"out"}
+  assert len(json.dumps(before)) < 1000
+  compile(shlex.split(captured["command"])[2], "<snapshot>", "exec")
+
+
+def test_verify_calc_engineering_math_functions():
+  import math
+
+  session = MockSession()
+  shared = serve.SharedState(session)
+  result = run(shared.verify_calc("sin(radians(90)) + log(e) + atan(1)"))
+
+  assert result.startswith("Result:")
+  value = float(result.split(":", 1)[1])
+  assert abs(value - (1 + 1 + math.pi / 4)) < 1e-9
+
+
+def test_short_step_keeps_tool_access_until_wrap_up():
+  session = MockSession()
+  session._time_left = 100
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, [], "test")
+  reply = serve.Reply()
+  reply.text = "done"
+  reply.finish = "stop"
+  agent.stream_completion = AsyncMock(return_value=reply)
+
+  result = run(agent.run(until=0))
+
+  assert result == "done"
+  assert agent.stream_completion.call_args.kwargs["tool_choice"] == "auto"
+
+
+def test_wrap_up_disables_tool_access():
+  session = MockSession()
+  session._time_left = 100
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, [], "test")
+  reply = serve.Reply()
+  reply.text = "done"
+  reply.finish = "stop"
+  agent.stream_completion = AsyncMock(return_value=reply)
+
+  result = run(agent.run(until=200))
+
+  assert result == "done"
+  assert agent.stream_completion.call_args.kwargs["tool_choice"] == "none"
+
+
+def test_read_only_roles_receive_only_read_only_mcp_tools():
+  session = MockSession()
+
+  async def fake_connect(self):
+    self.mcp_tools = {
+        "docs__read": (None, {
+            "name": "read", "description": "Read docs",
+            "annotations": {"readOnlyHint": True},
+        }),
+        "docs__write": (None, {
+            "name": "write", "description": "Write docs",
+            "annotations": {"readOnlyHint": False},
+        }),
+    }
+    return "mcp"
+
+  class FakeRoleAgent:
+    tools_by_role = {}
+
+    def __init__(self, session, shared, role_tools, system_template, read_only=False, role="worker", model=None):
+      self.role = role
+      self.messages = []
+      FakeRoleAgent.tools_by_role[role] = role_tools
+
+    async def setup(self, *args, **kwargs):
+      pass
+
+    async def run(self, until, final=False):
+      if self.role == "planner":
+        return "plan"
+      if self.role == "worker":
+        return "summary"
+      return "PASS"
+
+  def tool_names(tools):
+    return {tool["function"]["name"] for tool in tools}
+
+  with (
+      patch.object(serve, "RoleAgent", FakeRoleAgent),
+      patch.object(serve.SharedState, "connect_mcp", new=fake_connect),
+      patch.object(serve.SharedState, "snapshot_checksums", new=AsyncMock(return_value=({}, None))),
+  ):
+    run(serve.solve(session))
+
+  planner_tools = tool_names(FakeRoleAgent.tools_by_role["planner"])
+  verifier_tools = tool_names(FakeRoleAgent.tools_by_role["verifier"])
+  worker_tools = tool_names(FakeRoleAgent.tools_by_role["worker"])
+  assert "docs__read" in planner_tools
+  assert "docs__write" not in planner_tools
+  assert "docs__read" in verifier_tools
+  assert "docs__write" not in verifier_tools
+  assert "docs__read" in worker_tools
+  assert "docs__write" in worker_tools
+
+
+def test_pdf_format_validation_uses_stdlib_header_check():
+  import shlex
+
+  session = MockSession()
+  session.set_file("report.pdf", b"%PDF-1.4 fake")
+  shared = serve.SharedState(session)
+  captured = {}
+
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "PDF document", "timed_out": False, "truncated": False}
+    if "python3" in command and "header" in command:
+      captured["command"] = command
+      return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+
+  original_exec = session.exec
+  session.exec = mock_exec
+  result = run(shared._validate_file_format("/app/report.pdf", "pdf"))
+
+  assert result is None
+  command = captured["command"]
+  assert "pypdf" not in command
+  compile(shlex.split(command)[2], "<pdf-format>", "exec")
+
+
+def test_docx_format_validation_runs_without_python_docx():
+  import io
+  import shlex
+  import subprocess
+  import zipfile
+
+  buffer = io.BytesIO()
+  with zipfile.ZipFile(buffer, "w") as archive:
+    archive.writestr("[Content_Types].xml", "<Types/>")
+    archive.writestr("word/document.xml", "<document/>")
+  session = MockSession()
+  session.set_file("report.docx", buffer.getvalue())
+  shared = serve.SharedState(session)
+  captured = {}
+
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "Microsoft Word 2007+", "timed_out": False, "truncated": False}
+    if "python3" in command and "zipfile" in command:
+      captured["command"] = command
+      return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+
+  original_exec = session.exec
+  session.exec = mock_exec
+  result = run(shared._validate_file_format("/app/report.docx", "docx"))
+
+  assert result is None
+  parts = shlex.split(captured["command"])
+  script = parts[2]
+  assert "from docx" not in script
+  assert "import docx" not in script
+  with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as handle:
+    handle.write(buffer.getvalue())
+    path = handle.name
+  try:
+    completed = subprocess.run(
+        [sys.executable, "-c", script, path, "docx"],
+        capture_output=True, text=True, check=False,
+    )
+  finally:
+    os.unlink(path)
+  assert completed.returncode == 0, completed.stderr
 
 
 # === Run all tests ===
