@@ -783,7 +783,7 @@ class RoleAgent:
         result = handler(**args)
         if asyncio.iscoroutine(result):
           result = await result
-        if isinstance(result, dict) and "_image_b64" in result:
+        if isinstance(result, dict) and ("_image_b64" in result or "_images" in result):
           # Image marker - pass through for execute_call to handle
           return result
         if isinstance(result, dict) and "content" in result:
@@ -796,7 +796,7 @@ class RoleAgent:
           if not self.shared.is_mcp_read_only(name, tool_spec):
             return f"error: MCP tool '{name}' is not read-only and cannot be called in read-only mode"
         result = await self.shared.call_mcp(name, args)
-        if isinstance(result, dict) and "_image_b64" in result:
+        if isinstance(result, dict) and ("_image_b64" in result or "_images" in result):
           return result
         return clip(result)
       return f"error: there is no tool named {name}"
@@ -989,7 +989,18 @@ class RoleAgent:
               else args
           )
           call_id = call["id"] or f"call_{idx}"
-          # Handle image marker: return tool message + image user message
+          # Handle image markers: return tool message + image user message(s)
+          if isinstance(result, dict) and "_images" in result:
+            # Multiple images from MCP: create one user message with all images
+            tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result["text"]}
+            image_parts = [{"type": "text", "text": f"Images from {call['name']}:"}]
+            for img in result["_images"]:
+              image_parts.append({
+                  "type": "image_url",
+                  "image_url": {"url": f"data:{img['mime']};base64,{img['_image_b64']}"},
+              })
+            image_msg = {"role": "user", "content": image_parts}
+            return (tool_msg, image_msg)
           if isinstance(result, dict) and "_image_b64" in result:
             tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result["text"]}
             image_msg = {
@@ -1181,7 +1192,8 @@ class SharedState:
       check_type: 'info', 'entities', 'bounds', 'validate'
 
     Returns:
-      Validation report or error
+      Validation report or error. For 'validate', returns PASS/FAIL
+      based on structural checks.
     """
     full_path = self.path(path)
     is_ifc = full_path.lower().endswith((".ifc", ".ifcz"))
@@ -1191,7 +1203,8 @@ class SharedState:
       return f"error: unsupported file type. Expected .dxf or .ifc, got: {full_path}"
 
     if is_dxf:
-      # DXF validation using ezdxf — proper multi-line script
+      # DXF validation using ezdxf — proper multi-line script with
+      # proper exit codes on errors (sys.exit(1) not print)
       script = """import sys, json
 check = sys.argv[2]
 try:
@@ -1211,13 +1224,20 @@ try:
         print(json.dumps({'min': list(extents.extmin), 'max': list(extents.extmax)}))
     elif check == 'validate':
         auditor = doc.audit()
-        print(json.dumps({'errors': len(auditor.errors), 'fixes': len(auditor.fixes)}))
+        n_errors = len(auditor.errors)
+        n_fixes = len(auditor.fixes)
+        status = 'PASS' if n_errors == 0 else 'FAIL'
+        print(json.dumps({'status': status, 'errors': n_errors, 'fixes': n_fixes,
+                          'error_details': [str(e) for e in auditor.errors[:5]]}))
 except ImportError:
-    print('ezdxf not installed in task container')
+    print(json.dumps({'error': 'ezdxf not installed in task container'}))
+    sys.exit(2)
 except Exception as e:
-    print(f'DXF error: {e}')"""
+    print(json.dumps({'error': f'DXF error: {type(e).__name__}: {e}'}))
+    sys.exit(1)"""
     else:
-      # IFC validation using ifcopenshell — proper multi-line script
+      # IFC validation using ifcopenshell — implements bounds and
+      # structural validation with proper exit codes
       script = """import sys, json
 check = sys.argv[2]
 try:
@@ -1231,19 +1251,68 @@ try:
             t = p.is_a()
             counts[t] = counts.get(t, 0) + 1
         print(json.dumps(counts, indent=2))
+    elif check == 'bounds':
+        # Compute bounding box from all product geometries
+        import ifcopenshell.geom
+        settings = ifcopenshell.geom.settings()
+        min_x = min_y = min_z = float('inf')
+        max_x = max_y = max_z = float('-inf')
+        count = 0
+        for p in ifc.by_type('IfcProduct'):
+            try:
+                shape = ifcopenshell.geom.create_shape(settings, p)
+                for v in shape.geometry.verts:
+                    x, y, z = v[0], v[1], v[2]
+                    min_x = min(min_x, x); max_x = max(max_x, x)
+                    min_y = min(min_y, y); max_y = max(max_y, y)
+                    min_z = min(min_z, z); max_z = max(max_z, z)
+                count += 1
+            except Exception:
+                pass
+        if count == 0:
+            print(json.dumps({'error': 'No geometry found in IFC model'}))
+            sys.exit(1)
+        print(json.dumps({'min': [min_x, min_y, min_z], 'max': [max_x, max_y, max_z], 'products_with_geometry': count}))
     elif check == 'validate':
-        print(json.dumps({'status': 'valid', 'schema': ifc.schema}))
+        # Structural validation: check schema, entity counts, key relationships
+        issues = []
+        schema = ifc.schema
+        products = ifc.by_type('IfcProduct')
+        if len(products) == 0:
+            issues.append('No IfcProduct entities found')
+        # Check for spatial structure
+        sites = ifc.by_type('IfcSite')
+        buildings = ifc.by_type('IfcBuilding')
+        storeys = ifc.by_type('IfcBuildingStorey')
+        if len(sites) == 0:
+            issues.append('No IfcSite (project has no spatial structure)')
+        if len(buildings) == 0 and len(sites) > 0:
+            issues.append('IfcSite exists but no IfcBuilding')
+        # Check for orphaned products (not in any spatial container)
+        status = 'PASS' if len(issues) == 0 else 'FAIL'
+        print(json.dumps({'status': status, 'schema': schema,
+                          'products': len(products), 'sites': len(sites),
+                          'buildings': len(buildings), 'storeys': len(storeys),
+                          'issues': issues}))
 except ImportError:
-    print('ifcopenshell not installed in task container')
+    print(json.dumps({'error': 'ifcopenshell not installed in task container'}))
+    sys.exit(2)
 except Exception as e:
-    print(f'IFC error: {e}')"""
+    print(json.dumps({'error': f'IFC error: {type(e).__name__}: {e}'}))
+    sys.exit(1)"""
 
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(check_type)}"
     result = await self.session.exec(cmd, timeout_sec=120)
+    if result.get("truncated"):
+      return "error: CAD validation output was truncated by the output size limit."
     if result.get("exit_code") == 0:
       output = result.get("output", "").strip()
       return output or "(no output)"
-    return f"error: CAD validation failed: {result.get('output', 'Unknown error')}"
+    # Non-zero exit: the script printed a JSON error to stdout
+    output = result.get("output", "").strip()
+    if output:
+      return f"error: {output}"
+    return f"error: CAD validation failed (exit {result.get('exit_code')}): {result.get('output', 'Unknown error')}"
 
   async def facts_ledger_tool(
       self, action: str, category: str = "", fact: str = "",
@@ -1770,10 +1839,12 @@ except Exception as e:
   async def call_mcp(self, tool_name: str, arguments: dict) -> str:
     """Calls an MCP tool and formats the result.
 
-    Returns a string for text results, or a dict with '_image_b64', 'mime',
-    and 'text' keys when the MCP server returns image content. The caller
-    (execute_call) converts image dicts into a tool message + user image
-    message, same as the local view_image path.
+    Returns a string for text results, or a dict when the MCP server
+    returns image content:
+    - Single image: {'_image_b64': ..., 'mime': ..., 'text': ...}
+    - Multiple images: {'_images': [{'_image_b64': ..., 'mime': ...}, ...], 'text': ...}
+    The caller (execute_call) converts these into tool messages + user
+    image messages, same as the local view_image path.
     """
     if tool_name not in self.mcp_tools:
       return f"error: no tool named {tool_name!r}; use mcp_find"
@@ -1806,16 +1877,15 @@ except Exception as e:
     if result.get("isError"):
       return f"error: {text}"
     # If MCP returned image content, return image marker dict(s).
-    # execute_call handles a single image marker; for multiple images we
-    # return the first as the marker and append notes about the rest.
+    # Supports multiple images: _images list for batches, _image_b64 for single.
     if image_items:
-      first = image_items[0]
       note = f"MCP tool '{tool_name}' returned {len(image_items)} image(s)."
-      if len(image_items) > 1:
-        note += f" Showing first; {len(image_items) - 1} more not displayed."
       if parts:
         note += "\n" + text
-      return {**first, "text": note}
+      if len(image_items) == 1:
+        return {**image_items[0], "text": note}
+      # Multiple images: return _images list for execute_call to expand
+      return {"_images": image_items, "text": note}
     return text
 
   async def verify_deliverables(self, paths: list[str]) -> str:

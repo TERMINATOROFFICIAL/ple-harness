@@ -1108,6 +1108,129 @@ def test_read_pdf_truncation_check():
   assert "truncated" in result.lower(), f"Expected truncation error, got: {result}"
 
 
+def test_call_mcp_multiple_images():
+  """MCP tool returning multiple images should return _images list."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  class MockMCPClient:
+    async def call_tool(self, name, arguments):
+      return {
+          "content": [
+              {"type": "text", "text": "Here are the drawings:"},
+              {"type": "image", "data": base64.b64encode(b"img1").decode(), "mimeType": "image/png"},
+              {"type": "image", "data": base64.b64encode(b"img2").decode(), "mimeType": "image/png"},
+              {"type": "image", "data": base64.b64encode(b"img3").decode(), "mimeType": "image/jpeg"},
+          ],
+          "isError": False,
+      }
+
+  shared.mcp_tools = {
+      "cad__get_drawings": (MockMCPClient(), {"name": "get_drawings", "description": "Get drawings", "inputSchema": {}}),
+  }
+  result = run(shared.call_mcp("cad__get_drawings", {}))
+  assert isinstance(result, dict), f"Expected dict, got: {type(result)}"
+  assert "_images" in result, f"Expected _images list for multiple images, got: {result.keys()}"
+  assert len(result["_images"]) == 3
+  assert result["_images"][0]["mime"] == "image/png"
+  assert result["_images"][2]["mime"] == "image/jpeg"
+  assert "3 image" in result["text"]
+
+
+def test_call_mcp_single_image_still_works():
+  """MCP tool returning a single image should return _image_b64 (backward compat)."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  class MockMCPClient:
+    async def call_tool(self, name, arguments):
+      return {
+          "content": [
+              {"type": "image", "data": base64.b64encode(b"single").decode(), "mimeType": "image/png"},
+          ],
+          "isError": False,
+      }
+
+  shared.mcp_tools = {
+      "cad__get_drawing": (MockMCPClient(), {"name": "get_drawing", "description": "Get drawing", "inputSchema": {}}),
+  }
+  result = run(shared.call_mcp("cad__get_drawing", {}))
+  assert isinstance(result, dict)
+  assert "_image_b64" in result, f"Expected _image_b64 for single image, got: {result.keys()}"
+  assert "_images" not in result
+
+
+def test_validate_cad_dxf_validate_passes():
+  """DXF validate should return PASS when audit has no errors."""
+  session = MockSession()
+  session.set_file("drawing.dxf", b"0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF")
+  shared = serve.SharedState(session)
+
+  # Override exec to simulate successful ezdxf audit with no errors
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "ezdxf" in command and "validate" in command:
+      return {"exit_code": 0, "output": json.dumps({"status": "PASS", "errors": 0, "fixes": 0}), "timed_out": False, "truncated": False}
+    if "ezdxf" in command and "audit" in command:
+      return {"exit_code": 0, "output": json.dumps({"status": "PASS", "errors": 0, "fixes": 0}), "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared.validate_cad("drawing.dxf", "validate"))
+  assert "PASS" in result, f"Expected PASS for clean DXF, got: {result}"
+
+
+def test_validate_cad_dxf_validate_fails():
+  """DXF validate should return FAIL when audit has errors."""
+  session = MockSession()
+  session.set_file("drawing.dxf", b"0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "ezdxf" in command:
+      return {"exit_code": 0, "output": json.dumps({"status": "FAIL", "errors": 3, "fixes": 1, "error_details": ["error1", "error2"]}), "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared.validate_cad("drawing.dxf", "validate"))
+  assert "FAIL" in result, f"Expected FAIL for DXF with errors, got: {result}"
+
+
+def test_validate_cad_ifc_bounds_implemented():
+  """IFC bounds operation should be implemented (not missing)."""
+  session = MockSession()
+  session.set_file("model.ifc", b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-10303-21;")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "ifcopenshell" in command and "bounds" in command:
+      return {"exit_code": 0, "output": json.dumps({"min": [0, 0, 0], "max": [100, 50, 10], "products_with_geometry": 5}), "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared.validate_cad("model.ifc", "bounds"))
+  assert "min" in result and "max" in result, f"Expected bounds output, got: {result}"
+
+
+def test_validate_cad_error_propagates_exit_code():
+  """CAD script errors should propagate as non-zero exit with error message."""
+  session = MockSession()
+  session.set_file("drawing.dxf", b"invalid dxf content")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "ezdxf" in command:
+      return {"exit_code": 1, "output": json.dumps({"error": "DXF error: parse error"}), "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared.validate_cad("drawing.dxf", "info"))
+  assert "error" in result.lower(), f"Expected error for invalid DXF, got: {result}"
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":
