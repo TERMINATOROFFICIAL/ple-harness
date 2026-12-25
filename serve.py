@@ -1767,7 +1767,34 @@ except Exception as e:
           return "error: neither PyMuPDF nor pdftoppm is available in the task container. Cannot render PDF pages."
         return f"Could not render PDF page {page}. Error: {output or 'Unknown'}"
 
-      # For image files, read directly
+      # For image files, check size and resize if needed to stay under
+      # the 10 MB read_file limit (base64 adds ~33% overhead).
+      size_result = await self.session.exec(f"stat -c %s {shlex.quote(full_path)} 2>/dev/null || echo 0", timeout_sec=10)
+      file_size = int(size_result.get("output", "0").strip() or 0)
+      # Resize if file is large (base64 of 5MB file is ~6.7MB, safely under 10MB)
+      if file_size > 5 * 1024 * 1024:
+        # Resize using Python PIL in the task container
+        resize_script = (
+            "import sys; "
+            "from PIL import Image; "
+            "img = Image.open(sys.argv[1]); "
+            "img.thumbnail((2048, 2048)); "
+            "img.save(sys.argv[2], 'PNG')"
+        )
+        tmp_resized = f"/tmp/resized_{os.urandom(4).hex()}.png"
+        resize_result = await self.session.exec(
+            f"python3 -c {shlex.quote(resize_script)} {shlex.quote(full_path)} {shlex.quote(tmp_resized)} 2>/dev/null && cat {shlex.quote(tmp_resized)} | base64 -w0 && rm -f {shlex.quote(tmp_resized)}",
+            timeout_sec=60,
+        )
+        if resize_result.get("truncated"):
+          return "error: Resized image still exceeds output limit. Cannot deliver image."
+        if resize_result.get("exit_code") == 0 and resize_result.get("output", "").strip():
+          return {
+              "_image_b64": resize_result["output"].strip(),
+              "mime": "image/png",
+              "text": f"Image: {path} (resized from {file_size} bytes to fit limits). Image follows.",
+          }
+        # PIL not available — fall through to direct read (may fail if >10MB)
       data = await self.session.read_file(full_path)
       # Detect image type from magic bytes
       if data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -1995,25 +2022,65 @@ except Exception as e:
       elif lib == "openpyxl":
         script = f"import sys; from openpyxl import load_workbook; load_workbook(sys.argv[1])"
       else:
-        script = f"import sys, zipfile; zipfile.ZipFile(sys.argv[1]).testzip()"
+        # PPTX: check ZIP integrity AND required Open XML parts
+        script = (
+            "import sys, zipfile; "
+            "z = zipfile.ZipFile(sys.argv[1]); "
+            "bad = z.testzip(); "
+            "assert bad is None, f'Corrupt: {bad}'; "
+            "names = z.namelist(); "
+            "assert '[Content_Types].xml' in names, 'Missing [Content_Types].xml'; "
+            "assert 'ppt/presentation.xml' in names, 'Missing ppt/presentation.xml'"
+        )
       check = await self.session.exec(
           f"python3 -c {shlex.quote(script)} {quoted}",
           timeout_sec=30,
       )
       if check.get("exit_code") != 0:
-        return f"{expected_format.upper()} is corrupt or unreadable"
+        return f"{expected_format.upper()} is corrupt or missing required parts: {check.get('output', '')[:200]}"
 
     elif expected_format in ("ifc",):
-      if "ifc" not in file_type and "iso" not in file_type and "text" not in file_type:
-        return f"expected IFC but file is '{file_type}'"
+      # IFC files must start with ISO-10303-21 header (STEP format)
+      # Do NOT accept generic "text" — check for the actual IFC magic
+      header_check = await self.session.exec(
+          f"head -c 200 {quoted} 2>/dev/null | grep -q 'ISO-10303-21' && echo 'VALID_IFC' || echo 'INVALID'",
+          timeout_sec=10,
+      )
+      if "VALID_IFC" not in header_check.get("output", ""):
+        return "expected IFC (ISO-10303-21 STEP format) but file does not have IFC header"
 
     elif expected_format in ("dxf",):
-      if "dxf" not in file_type and "autocad" not in file_type and "text" not in file_type:
-        return f"expected DXF but file is '{file_type}'"
+      # DXF files must contain DXF structure markers (SECTION, ENTITIES, EOF)
+      # Do NOT accept generic "text" — check for actual DXF structure
+      structure_check = await self.session.exec(
+          f"head -c 4096 {quoted} 2>/dev/null | grep -qE 'SECTION|ENTITIES|EOF' && echo 'VALID_DXF' || echo 'INVALID'",
+          timeout_sec=10,
+      )
+      if "VALID_DXF" not in structure_check.get("output", ""):
+        return "expected DXF but file does not contain DXF structure markers (SECTION/ENTITIES/EOF)"
 
     elif expected_format in ("csv",):
-      if "csv" not in file_type and "text" not in file_type and "ascii" not in file_type:
-        return f"expected CSV but file is '{file_type}'"
+      # CSV must have at least one row with consistent column count
+      # A generic text file is not necessarily CSV
+      csv_check = await self.session.exec(
+          f"python3 -c {shlex.quote('''import sys, csv
+with open(sys.argv[1], \"r\", errors=\"replace\") as f:
+    reader = csv.reader(f)
+    rows = list(reader)
+    if len(rows) < 1:
+        print(\"EMPTY\"); sys.exit(1)
+    cols = len(rows[0])
+    if cols < 1:
+        print(\"NO_COLS\"); sys.exit(1)
+    for i, row in enumerate(rows[1:10], 2):
+        if len(row) != cols:
+            print(f\"INCONSISTENT at row {i}: {len(row)} vs {cols}\"); sys.exit(1)
+    print(f\"VALID_CSV rows={len(rows)} cols={cols}\")''')} {quoted}",
+          timeout_sec=15,
+      )
+      csv_output = csv_check.get("output", "")
+      if csv_check.get("exit_code") != 0 or "VALID_CSV" not in csv_output:
+        return f"expected valid CSV but file does not have consistent structure: {csv_output[:200]}"
 
     elif expected_format in ("png", "jpg", "jpeg", "gif", "webp"):
       if "image" not in file_type:

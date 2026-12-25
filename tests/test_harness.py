@@ -1231,6 +1231,104 @@ def test_validate_cad_error_propagates_exit_code():
   assert "error" in result.lower(), f"Expected error for invalid DXF, got: {result}"
 
 
+def test_validate_format_ifc_requires_header():
+  """IFC validation should reject files without ISO-10303-21 header."""
+  session = MockSession()
+  session.set_file("model.ifc", b"just some plain text, not an IFC file")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
+    if "ISO-10303-21" in command and "head" in command:
+      return {"exit_code": 1, "output": "INVALID\n", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared._validate_file_format("/app/model.ifc", "ifc"))
+  assert result is not None
+  assert "IFC" in result or "ISO-10303-21" in result
+
+
+def test_validate_format_ifc_accepts_valid_header():
+  """IFC validation should accept files with ISO-10303-21 header."""
+  session = MockSession()
+  session.set_file("model.ifc", b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-10303-21;")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "ISO-10303-21", "timed_out": False, "truncated": False}
+    if "ISO-10303-21" in command and "head" in command:
+      return {"exit_code": 0, "output": "VALID_IFC\n", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared._validate_file_format("/app/model.ifc", "ifc"))
+  assert result is None, f"Expected None (valid) for proper IFC, got: {result}"
+
+
+def test_validate_format_dxf_requires_structure():
+  """DXF validation should reject files without DXF structure markers."""
+  session = MockSession()
+  session.set_file("drawing.dxf", b"just plain text without DXF structure")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
+    if "SECTION" in command and "head" in command:
+      return {"exit_code": 1, "output": "INVALID\n", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared._validate_file_format("/app/drawing.dxf", "dxf"))
+  assert result is not None
+  assert "DXF" in result
+
+
+def test_validate_format_csv_checks_structure():
+  """CSV validation should check for consistent column structure."""
+  session = MockSession()
+  session.set_file("data.csv", b"a,b,c\n1,2,3\n4,5,6")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
+    if "csv" in command and "reader" in command:
+      return {"exit_code": 0, "output": "VALID_CSV rows=3 cols=3\n", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared._validate_file_format("/app/data.csv", "csv"))
+  assert result is None, f"Expected None (valid) for proper CSV, got: {result}"
+
+
+def test_validate_format_csv_rejects_inconsistent():
+  """CSV validation should reject files with inconsistent columns."""
+  session = MockSession()
+  session.set_file("data.csv", b"a,b,c\n1,2\n3,4,5,6")
+  shared = serve.SharedState(session)
+
+  original_exec = session.exec
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
+    if "csv" in command and "reader" in command:
+      return {"exit_code": 1, "output": "INCONSISTENT at row 2: 2 vs 3\n", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+  session.exec = mock_exec
+
+  result = run(shared._validate_file_format("/app/data.csv", "csv"))
+  assert result is not None
+  assert "CSV" in result
+
+
 # === Run all tests ===
 
 if __name__ == "__main__":
