@@ -1339,10 +1339,11 @@ def test_facts_ledger_lifecycle_verify():
   assert "id=0" in result
   assert "extracted" in result.lower()
 
-  # Verify the fact
-  result = run(shared.facts_ledger_tool("verify", fact_id=0))
+  # Verify the fact (with evidence)
+  result = run(shared.facts_ledger_tool("verify", fact_id=0, evidence="recalculated via verify_calc"))
   assert "VERIFIED" in result
   assert shared.facts_ledger[0]["status"] == "verified"
+  assert shared.facts_ledger[0].get("evidence") == "recalculated via verify_calc"
 
   # Dispute it
   result = run(shared.facts_ledger_tool("dispute", fact_id=0))
@@ -1411,7 +1412,7 @@ def test_facts_ledger_get_shows_status():
   shared = serve.SharedState(session)
 
   run(shared.facts_ledger_tool("add", category="measurement", fact="load = 10 kN"))
-  run(shared.facts_ledger_tool("verify", fact_id=0))
+  run(shared.facts_ledger_tool("verify", fact_id=0, evidence="cross-checked against spec"))
 
   result = run(shared.facts_ledger_tool("get"))
   assert "VERIFIED" in result
@@ -1472,6 +1473,25 @@ def test_csv_validation_checks_all_rows():
   result = run(shared._validate_file_format("/app/data.csv", "csv"))
   assert result is not None, "Expected error for inconsistent CSV at row 15"
   assert "CSV" in result or "INCONSISTENT" in result
+
+
+def test_facts_ledger_verify_requires_evidence():
+  """verify without evidence should be rejected."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  run(shared.facts_ledger_tool("add", category="measurement", fact="load = 10 kN"))
+
+  # Verify WITHOUT evidence should fail
+  result = run(shared.facts_ledger_tool("verify", fact_id=0))
+  assert "error" in result.lower()
+  assert "evidence" in result.lower()
+  assert shared.facts_ledger[0]["status"] == "extracted"  # unchanged
+
+  # Verify WITH evidence should succeed
+  result = run(shared.facts_ledger_tool("verify", fact_id=0, evidence="recalculated"))
+  assert "VERIFIED" in result
+  assert shared.facts_ledger[0]["status"] == "verified"
 
 
 # === Run all tests ===

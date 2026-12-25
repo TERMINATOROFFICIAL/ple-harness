@@ -242,10 +242,14 @@ DOC_TOOLS = [
     ),
     tool(
         "view_image",
-        "View an image file (PNG, JPEG, GIF, WebP) or render a PDF page as an image. Returns the image for visual inspection. Supports multimodal models.",
+        "View an image file (PNG, JPEG, GIF, WebP) or render a PDF page as an image. Returns the image for visual inspection. Supports multimodal models. Use dpi for higher resolution, region for cropping, max_width/max_height to control output size.",
         ["path"],
         path={"type": "string", "description": "Path to the image file or PDF"},
         page={"type": "integer", "description": "For PDFs: page number to render (1-indexed, default 1)"},
+        dpi={"type": "integer", "description": "For PDFs: rendering DPI (default 150, higher for dense drawings, e.g., 300)"},
+        region={"type": "string", "description": "For PDFs: crop region as 'x0,y0,x1,y1' in PDF points (e.g., '100,200,400,600') for high-res detail views"},
+        max_width={"type": "integer", "description": "Maximum output width in pixels (for resizing large images)"},
+        max_height={"type": "integer", "description": "Maximum output height in pixels (for resizing large images)"},
     ),
     tool(
         "read_image_ocr",
@@ -310,6 +314,10 @@ DOC_TOOLS = [
         status={
             "type": "string",
             "description": "New status for 'set_status': 'extracted', 'cross_checked', 'verified', 'disputed', 'superseded'",
+        },
+        evidence={
+            "type": "string",
+            "description": "Evidence reference (required when marking VERIFIED): what verified this fact, e.g., 'recalculated via verify_calc', 'cross-checked S-202'",
         },
     ),
     tool(
@@ -1389,7 +1397,7 @@ except Exception as e:
       source_file: str = "", page: str = "", confidence: str = "medium",
       fact_type: str = "input", value: float | None = None,
       unit: str = "", quantity: str = "", revision: str = "",
-      fact_id: int | None = None, status: str = "",
+      fact_id: int | None = None, status: str = "", evidence: str = "",
   ) -> str:
     """Records or retrieves engineering facts with provenance and typed quantities.
 
@@ -1410,6 +1418,8 @@ except Exception as e:
       revision: Drawing/document revision (optional)
       fact_id: Index of fact to update (for verify/dispute/supersede/set_status)
       status: New status for 'set_status' action
+      evidence: Evidence reference required when marking VERIFIED
+        (e.g., 'recalculated via verify_calc', 'cross-checked S-202', 'measured in CAD')
 
     Returns:
       Confirmation or the facts list
@@ -1486,9 +1496,16 @@ except Exception as e:
       new_status = status if action == "set_status" else ACTION_TO_STATUS[action]
       if new_status not in VALID_STATUSES:
         return f"error: invalid status '{new_status}'. Valid: {', '.join(VALID_STATUSES)}"
+      # Require evidence when marking a fact as VERIFIED
+      if new_status == "verified" and not evidence:
+        return ("error: evidence is required when marking a fact as VERIFIED. "
+                "Provide what verified it (e.g., 'recalculated via verify_calc', "
+                "'cross-checked against S-202', 'measured in CAD').")
       self.facts_ledger[fact_id]["status"] = new_status
       self.facts_ledger[fact_id]["status_timestamp"] = __import__("time").time()
-      return f"Fact id={fact_id} status updated to {new_status.upper()}"
+      if evidence:
+        self.facts_ledger[fact_id]["evidence"] = evidence
+      return f"Fact id={fact_id} status updated to {new_status.upper()}" + (f" (evidence: {evidence})" if evidence else "")
     elif action == "clear":
       count = len(self.facts_ledger)
       self.facts_ledger.clear()
@@ -1817,11 +1834,21 @@ except Exception as e:
       return "error: neither openpyxl nor stdlib extraction worked. Cannot read XLSX."
     return f"error: {output or 'xlsx parsing failed'}"
 
-  async def view_image(self, path: str, page: int = 1) -> dict | str:
+  async def view_image(self, path: str, page: int = 1, dpi: int = 150,
+                       region: str | None = None, max_width: int | None = None,
+                       max_height: int | None = None) -> dict | str:
     """Loads an image for multimodal viewing.
 
     Returns a dict with '_image_b64', 'mime', and 'text' keys. The caller
     (execute_call) converts this into a tool message + user image message.
+
+    Args:
+      path: Path to image file or PDF
+      page: For PDFs, page number (1-indexed, default 1)
+      dpi: For PDFs, rendering DPI (default 150)
+      region: For PDFs, crop region 'x0,y0,x1,y1' in PDF points
+      max_width: Maximum output width in pixels (resizes large images)
+      max_height: Maximum output height in pixels (resizes large images)
 
     Returns:
       Dict with image data, or a text error message.
@@ -1834,28 +1861,51 @@ except Exception as e:
 
       if ".pdf" in full_path.lower() or "PDF" in file_info:
         # Render PDF page using PyMuPDF (fitz) in task container
+        # Supports dpi, region crop, and max dimensions
         script = (
             "import sys, base64; "
             "import fitz; "
             "doc = fitz.open(sys.argv[1]); "
             "page = doc[int(sys.argv[2]) - 1]; "
-            "pix = page.get_pixmap(dpi=150); "
-            "img_bytes = pix.tobytes('png'); "
+            "dpi = int(sys.argv[3]); "
+            "region = sys.argv[4]; "
+            "mw = sys.argv[5]; mh = sys.argv[6]; "
+            "clip = None; "
+            "if region and region != 'null':\n"
+            "    x0, y0, x1, y1 = [float(v) for v in region.split(',')];\n"
+            "    clip = fitz.Rect(x0, y0, x1, y1);\n"
+            "pix = page.get_pixmap(dpi=dpi, clip=clip); "
+            "if mw != 'null' or mh != 'null':\n"
+            "    import PIL.Image; "
+            "    import io; "
+            "    img = PIL.Image.open(io.BytesIO(pix.tobytes('png'))); "
+            "    w, h = img.size; "
+            "    mw_val = int(mw) if mw != 'null' else w; "
+            "    mh_val = int(mh) if mh != 'null' else h; "
+            "    img.thumbnail((mw_val, mh_val)); "
+            "    buf = io.BytesIO(); img.save(buf, 'PNG'); "
+            "    img_bytes = buf.getvalue(); "
+            "else:\n"
+            "    img_bytes = pix.tobytes('png'); "
             "print(base64.b64encode(img_bytes).decode())"
         )
-        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page}"
+        region_json = json.dumps(region) if region else "null"
+        mw_json = json.dumps(max_width) if max_width else "null"
+        mh_json = json.dumps(max_height) if max_height else "null"
+        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} {dpi} {shlex.quote(region_json)} {shlex.quote(mw_json)} {shlex.quote(mh_json)}"
         result = await self.session.exec(cmd, timeout_sec=60)
         b64 = result.get("output", "").strip()
         # Check truncation — base64 image data must not be transported through
         # a capped stdout channel. If truncated, the image data is corrupted.
         if result.get("truncated"):
           return (f"error: Rendered image exceeds the output size limit and was truncated. "
-                  f"Cannot deliver image data. Try viewing a specific region or use a lower DPI.")
+                  f"Cannot deliver image data. Try a smaller region, lower DPI, or max_width/max_height.")
         if b64 and result.get("exit_code") == 0:
+          region_desc = f", region={region}" if region else ""
           return {
               "_image_b64": b64,
               "mime": "image/png",
-              "text": f"Rendered PDF page {page} of {path} (150 DPI). Image follows.",
+              "text": f"Rendered PDF page {page} of {path} ({dpi} DPI{region_desc}). Image follows.",
           }
         output = result.get("output", "")
         if "ModuleNotFoundError" in output or "No module named" in output or "ImportError" in output:
@@ -1863,7 +1913,7 @@ except Exception as e:
           quoted = shlex.quote(full_path)
           tmp_out = f"/tmp/pdf_render_{page}_{os.urandom(4).hex()}"
           fb = await self.session.exec(
-              f"pdftoppm -f {page} -l {page} -r 150 -png -singlefile {quoted} {shlex.quote(tmp_out)} 2>/dev/null && base64 -w0 {shlex.quote(tmp_out + '.png')} && rm -f {shlex.quote(tmp_out + '.png')}",
+              f"pdftoppm -f {page} -l {page} -r {dpi} -png -singlefile {quoted} {shlex.quote(tmp_out)} 2>/dev/null && base64 -w0 {shlex.quote(tmp_out + '.png')} && rm -f {shlex.quote(tmp_out + '.png')}",
               timeout_sec=60,
           )
           if fb.get("truncated"):
