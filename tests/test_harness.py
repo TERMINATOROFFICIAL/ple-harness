@@ -32,6 +32,7 @@ class MockSession:
     self.mcp_servers = []
     self.final_message = ""
     self._files = {}  # path -> bytes
+    self._symlinks = {}
     self._logs = []
     self._usage = []
     self._time_left = 21600
@@ -61,12 +62,13 @@ class MockSession:
     if command.startswith("file ") or command.startswith("ls -la"):
       return {"exit_code": 0, "output": "test file: ASCII text\n", "timed_out": False}
     if "find" in command and "sha256sum" in command:
-      # Simulate: find . -type f -exec sha256sum {} +
       import hashlib
       lines = []
       for path, data in sorted(self._files.items()):
         h = hashlib.sha256(data).hexdigest()
         lines.append(f"{h} ./{path}")
+      for path, target in sorted(self._symlinks.items()):
+        lines.append(f"SYMLINK ./{path} -> {target}")
       return {"exit_code": 0, "output": "\n".join(lines) + ("\n" if lines else ""), "timed_out": False, "truncated": False}
     if "python3" in command:
       return {"exit_code": 0, "output": "42\n", "timed_out": False}
@@ -112,6 +114,9 @@ class MockSession:
     if isinstance(content, str):
       content = content.encode("utf-8")
     self._files[self._normalize(path)] = content
+
+  def set_symlink(self, path, target):
+    self._symlinks[self._normalize(path)] = target
 
 
 def run(coro):
@@ -1365,7 +1370,7 @@ def test_facts_ledger_revision_supersession():
   result = run(shared.facts_ledger_tool(
       "add", category="measurement", fact="beam span = 6.2 m",
       quantity="beam span", value=6.2, unit="m", revision="Rev B",
-      source_file="S-201.dxf"
+      source_file="S-201.dxf", element="Beam A", location="Level 2"
   ))
   assert "id=0" in result
 
@@ -1373,7 +1378,7 @@ def test_facts_ledger_revision_supersession():
   result = run(shared.facts_ledger_tool(
       "add", category="measurement", fact="beam span = 6.5 m",
       quantity="beam span", value=6.5, unit="m", revision="Rev C",
-      source_file="S-201.dxf"
+      source_file="S-201.dxf", element="Beam A", location="Level 2"
   ))
   assert "id=1" in result
 
@@ -1392,13 +1397,13 @@ def test_facts_ledger_no_supersession_across_files():
   run(shared.facts_ledger_tool(
       "add", category="measurement", fact="Beam A span = 6.2 m",
       quantity="span", value=6.2, unit="m", revision="Rev B",
-      source_file="S-201.dxf"
+      source_file="S-201.dxf", element="Beam A", location="Level 2"
   ))
   # Beam B span from drawing S-202 (different file, same quantity string)
   run(shared.facts_ledger_tool(
       "add", category="measurement", fact="Beam B span = 4.5 m",
       quantity="span", value=4.5, unit="m", revision="Rev A",
-      source_file="S-202.dxf"
+      source_file="S-202.dxf", element="Beam B", location="Level 2"
   ))
 
   # Neither should be superseded — different source files
@@ -1536,6 +1541,331 @@ def test_verifier_uses_separate_model():
   # Explicit model override
   verifier2 = serve.RoleAgent(session, shared, [], "test", read_only=True, role="verifier", model="other-model")
   assert verifier2.model == "other-model"
+
+
+def make_tool_reply(calls):
+  reply = serve.Reply()
+  reply.finish = "tool_calls"
+  for index, (name, args) in enumerate(calls):
+    part = MagicMock()
+    part.index = index
+    part.id = f"call_{index}"
+    part.function.name = name
+    part.function.arguments = json.dumps(args)
+    part.model_extra = {}
+    part.extra_content = None
+    reply.add_call(part)
+  return reply
+
+
+def run_agent_with_calls(calls, run_tool):
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, [], "test")
+  final = serve.Reply()
+  final.text = "done"
+  final.finish = "stop"
+  agent._stream_with_timeout = AsyncMock(side_effect=[make_tool_reply(calls), final])
+  agent.run_tool = run_tool
+  return run(agent.run(until=0))
+
+
+def test_scheduler_preserves_write_order_and_parallelizes_independent_files():
+  events = []
+  active = 0
+  max_active = 0
+
+  async def fake_run_tool(name, args):
+    nonlocal active, max_active
+    path = args.get("path", "")
+    events.append(("start", name, path))
+    active += 1
+    max_active = max(max_active, active)
+    await asyncio.sleep(0.02)
+    events.append(("end", name, path))
+    active -= 1
+    return "ok"
+
+  calls = [
+      ("write_file", {"path": "out/a.txt", "content": "A1"}),
+      ("write_file", {"path": "out/b.txt", "content": "B1"}),
+      ("edit_file", {"path": "out/../out/a.txt", "old_text": "A1", "new_text": "A2"}),
+      ("read_file", {"path": "out/a.txt"}),
+  ]
+  run_agent_with_calls(calls, fake_run_tool)
+
+  assert max_active >= 2
+  assert events.index(("end", "write_file", "out/a.txt")) < events.index(("start", "edit_file", "out/../out/a.txt"))
+  assert events.index(("end", "edit_file", "out/../out/a.txt")) < events.index(("start", "read_file", "out/a.txt"))
+
+
+def test_scheduler_unknown_mcp_calls_are_serial_barriers():
+  events = []
+  active = 0
+  max_active = 0
+
+  async def fake_run_tool(name, args):
+    nonlocal active, max_active
+    target = args.get("path") or args.get("tool", "")
+    events.append(("start", name, target))
+    active += 1
+    max_active = max(max_active, active)
+    await asyncio.sleep(0.02)
+    events.append(("end", name, target))
+    active -= 1
+    return "ok"
+
+  calls = [
+      ("mcp_call", {"tool": "missing__update", "arguments": {}}),
+      ("mcp_call", {"tool": "missing__update_two", "arguments": {}}),
+      ("read_file", {"path": "out/a.txt"}),
+  ]
+  run_agent_with_calls(calls, fake_run_tool)
+
+  assert max_active == 1
+  assert events.index(("end", "mcp_call", "missing__update")) < events.index(("start", "mcp_call", "missing__update_two"))
+  assert events.index(("end", "mcp_call", "missing__update_two")) < events.index(("start", "read_file", "out/a.txt"))
+
+
+def test_snapshot_hidden_files_do_not_collide():
+  session = MockSession()
+  session.set_file(".env", "hidden")
+  session.set_file("env", "visible")
+  shared = serve.SharedState(session)
+
+  before, err = run(shared.snapshot_checksums())
+  assert err is None
+  assert ".env" in before
+  assert "env" in before
+  assert before[".env"] != before["env"]
+
+
+def test_snapshot_detects_symlink_target_change():
+  session = MockSession()
+  session.set_file("target.txt", "target")
+  session.set_symlink("link.txt", "target.txt")
+  shared = serve.SharedState(session)
+
+  before, err = run(shared.snapshot_checksums())
+  assert err is None
+  assert before["link.txt"] == "symlink:target.txt"
+
+  session.set_symlink("link.txt", "other.txt")
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is not None
+  assert "link.txt" in result
+  assert "modified" in result
+
+
+def test_view_image_pdf_region_argument_is_not_json_quoted():
+  import shlex
+
+  session = MockSession()
+  session.set_file("drawing.pdf", b"%PDF-1.4 fake")
+  shared = serve.SharedState(session)
+  captured = {}
+
+  async def mock_exec(command, timeout_sec=120):
+    if command.startswith("file "):
+      return {"exit_code": 0, "output": "PDF document", "timed_out": False, "truncated": False}
+    if "fitz" in command:
+      captured["command"] = command
+      return {"exit_code": 0, "output": "aGVsbG8=", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+
+  original_exec = session.exec
+  session.exec = mock_exec
+  result = run(shared.view_image(
+      "drawing.pdf", page=2, dpi=300, region="100,200,300,400",
+      max_width=800, max_height=600,
+  ))
+
+  assert isinstance(result, dict)
+  parts = shlex.split(captured["command"])
+  assert parts[5] == "300"
+  assert parts[6] == "100,200,300,400"
+  assert parts[7] == "800"
+  assert parts[8] == "600"
+
+
+def test_view_image_pdftoppm_fallback_honors_region_and_dimensions():
+  session = MockSession()
+  session.set_file("drawing.pdf", b"%PDF-1.4 fake")
+  shared = serve.SharedState(session)
+  captured = {}
+
+  async def mock_exec(command, timeout_sec=120):
+    if command.startswith("file "):
+      return {"exit_code": 0, "output": "PDF document", "timed_out": False, "truncated": False}
+    if "fitz" in command:
+      return {"exit_code": 1, "output": "ModuleNotFoundError: No module named 'fitz'", "timed_out": False, "truncated": False}
+    if "pdftoppm" in command:
+      captured["command"] = command
+      return {"exit_code": 0, "output": "aGVsbG8=", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+
+  original_exec = session.exec
+  session.exec = mock_exec
+  result = run(shared.view_image(
+      "drawing.pdf", page=1, dpi=300, region="100,200,300,400",
+      max_width=800, max_height=600,
+  ))
+
+  assert isinstance(result, dict)
+  command = captured["command"]
+  assert "-r 300" in command
+  assert "-x 416" in command
+  assert "-y 833" in command
+  assert "-scale-to-x 800" in command
+  assert "-scale-to-y 600" in command
+  assert "300 DPI" in result["text"]
+
+
+def test_read_image_ocr_pdf_region_and_render_failure():
+  import shlex
+
+  session = MockSession()
+  session.set_file("scan.pdf", b"%PDF-1.4 fake")
+  shared = serve.SharedState(session)
+  captured = {}
+
+  async def mock_exec(command, timeout_sec=120):
+    if "which tesseract" in command:
+      return {"exit_code": 0, "output": "/usr/bin/tesseract", "timed_out": False, "truncated": False}
+    if "fitz" in command:
+      captured["command"] = command
+      return {"exit_code": 1, "output": "render failed", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+
+  original_exec = session.exec
+  session.exec = mock_exec
+  result = run(shared.read_image_ocr(
+      "scan.pdf", page=3, dpi=300, region="100,200,300,400",
+  ))
+
+  assert "error" in result.lower()
+  assert "render failed" in result
+  assert "exit $status" in captured["command"]
+  parts = shlex.split(captured["command"])
+  assert parts[4] == "3"
+  assert parts[5] == "300"
+  assert parts[6] == "100,200,300,400"
+
+
+def test_validate_cad_ifc_validate_uses_containment_relationships():
+  session = MockSession()
+  session.set_file("model.ifc", b"ISO-10303-21;\n")
+  shared = serve.SharedState(session)
+  captured = {}
+
+  async def mock_exec(command, timeout_sec=120):
+    if "ifcopenshell" in command and "validate" in command:
+      captured["command"] = command
+      return {"exit_code": 0, "output": json.dumps({"status": "PASS"}), "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+
+  original_exec = session.exec
+  session.exec = mock_exec
+  run(shared.validate_cad("model.ifc", "validate"))
+
+  command = captured["command"]
+  assert "IfcRelContainedInSpatialStructure" in command
+  assert "IfcSpatialStructureElement" in command
+  assert "validation_scope" in command
+
+
+def test_facts_ledger_same_file_different_element_does_not_supersede():
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="Beam A span = 6.2 m",
+      quantity="span", revision="Rev B", source_file="S-201.dxf",
+      element="Beam A", location="Level 2",
+  ))
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="Beam B span = 4.5 m",
+      quantity="span", revision="Rev C", source_file="S-201.dxf",
+      element="Beam B", location="Level 2",
+  ))
+
+  assert shared.facts_ledger[0]["status"] == "extracted"
+  assert shared.facts_ledger[1]["status"] == "extracted"
+
+
+def test_facts_ledger_older_revision_does_not_supersede_newer():
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="Beam A span = 6.5 m",
+      quantity="span", revision="Rev C", source_file="S-201.dxf",
+      element="Beam A", location="Level 2",
+  ))
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="Beam A span = 6.2 m",
+      quantity="span", revision="Rev B", source_file="S-201.dxf",
+      element="Beam A", location="Level 2",
+  ))
+
+  assert shared.facts_ledger[0]["status"] == "extracted"
+  assert shared.facts_ledger[1]["status"] == "superseded"
+  assert shared.facts_ledger[1]["superseded_by"] == "rev:Rev C"
+
+
+def test_facts_ledger_missing_scope_does_not_supersede():
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="span = 6.2 m",
+      quantity="span", revision="Rev B", source_file="S-201.dxf",
+  ))
+  run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="span = 6.5 m",
+      quantity="span", revision="Rev C", source_file="S-201.dxf",
+  ))
+
+  assert shared.facts_ledger[0]["status"] == "extracted"
+  assert shared.facts_ledger[1]["status"] == "extracted"
+
+
+def test_csv_validation_script_checks_late_rows():
+  import shlex
+  import subprocess
+
+  rows = ["a,b,c"] + [f"{i},{i},{i}" for i in range(1, 14)] + ["14,15"]
+  session = MockSession()
+  session.set_file("data.csv", "\n".join(rows).encode())
+  shared = serve.SharedState(session)
+  captured = {}
+
+  async def mock_exec(command, timeout_sec=120):
+    if "file -b" in command:
+      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
+    if "csv" in command and "reader" in command:
+      captured["command"] = command
+      return {"exit_code": 0, "output": "VALID_CSV", "timed_out": False, "truncated": False}
+    return await original_exec(command, timeout_sec)
+
+  original_exec = session.exec
+  session.exec = mock_exec
+  run(shared._validate_file_format("/app/data.csv", "csv"))
+
+  script = shlex.split(captured["command"])[2]
+  with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as handle:
+    handle.write("\n".join(rows))
+    path = handle.name
+  try:
+    completed = subprocess.run(
+        [sys.executable, "-c", script, path],
+        capture_output=True, text=True, check=False,
+    )
+  finally:
+    os.unlink(path)
+
+  assert completed.returncode != 0
+  assert "row 15" in completed.stdout
 
 
 # === Run all tests ===
