@@ -166,6 +166,105 @@ def test_marked_messages_format():
     assert "cache_control" not in marked[2]
 
 
+def test_checksum_snapshot_flow():
+  """Tests the full checksum snapshot/verify flow used by planner/verifier."""
+  session = MockSession()
+  session.set_file("report.md", "original")
+  session.set_file("data.txt", "data")
+  shared = serve.SharedState(session)
+
+  # Snapshot before
+  before, err = run(shared.snapshot_checksums())
+  assert err is None
+  assert len(before) == 2
+
+  # No changes — verify passes
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is None
+
+  # Modify a file — verify detects it
+  session.set_file("report.md", "modified")
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is not None
+  assert "modified" in result
+
+  # Create a new file — verify detects it
+  session.set_file("report.md", "original")  # restore
+  session.set_file("new_file.txt", "new")
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is not None
+  assert "new file" in result
+
+  # Delete a file — verify detects it
+  del session._files["new_file.txt"]
+  del session._files["data.txt"]
+  result = run(shared.verify_checksums_unchanged(before))
+  assert result is not None
+  assert "deleted" in result
+
+
+def test_facts_ledger_full_lifecycle():
+  """Tests the complete facts ledger lifecycle: add -> verify -> dispute -> supersede."""
+  session = MockSession()
+  shared = serve.SharedState(session)
+
+  # Add a fact
+  result = run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="beam depth = 450 mm",
+      quantity="beam depth", value=450, unit="mm",
+      source_file="S-201.dxf", revision="Rev B"
+  ))
+  assert "id=0" in result
+  assert shared.facts_ledger[0]["status"] == "extracted"
+
+  # Verify with evidence
+  result = run(shared.facts_ledger_tool("verify", fact_id=0, evidence="measured in CAD"))
+  assert "VERIFIED" in result
+  assert shared.facts_ledger[0]["status"] == "verified"
+  assert shared.facts_ledger[0]["evidence"] == "measured in CAD"
+
+  # Add conflicting revision from same source — should supersede
+  result = run(shared.facts_ledger_tool(
+      "add", category="measurement", fact="beam depth = 500 mm",
+      quantity="beam depth", value=500, unit="mm",
+      source_file="S-201.dxf", revision="Rev C"
+  ))
+  assert shared.facts_ledger[0]["status"] == "superseded"
+  assert shared.facts_ledger[0]["superseded_by"] == "rev:Rev C"
+  assert shared.facts_ledger[1]["status"] == "extracted"
+
+  # Get shows all facts with status
+  result = run(shared.facts_ledger_tool("get"))
+  assert "SUPERSEDED" in result
+  assert "id=0" in result
+  assert "id=1" in result
+
+
+def test_deliverable_checklist_union():
+  """Tests that verify_deliverables checks union of checklist and supplied paths."""
+  session = MockSession()
+  session.set_file("out/a.md", "A")
+  session.set_file("out/b.md", "B")
+  session.set_file("out/c.md", "C")
+  shared = serve.SharedState(session)
+
+  shared.deliverables_checklist = [
+      {"path": "out/a.md", "format": "md"},
+      {"path": "out/b.md", "format": "md"},
+  ]
+
+  # Supply only one path — both checklist items should be checked
+  result = run(shared.verify_deliverables(["out/a.md"]))
+  assert "PASS: out/a.md" in result
+  assert "PASS: out/b.md" in result, "Checklist item should be checked even if not supplied"
+
+  # Supply a non-checklist path — it should also be checked
+  result = run(shared.verify_deliverables(["out/c.md"]))
+  assert "PASS: out/c.md" in result
+  assert "PASS: out/a.md" in result
+  assert "PASS: out/b.md" in result
+
+
 if __name__ == "__main__":
   tests = [
       (name, func)
