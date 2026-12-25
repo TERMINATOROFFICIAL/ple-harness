@@ -1,6 +1,6 @@
 # PLE Harness: Plan-Verify Architecture with Protected Engineering Facts
 
-**Commit:** `a15c847` (full SHA in git log)
+**Harness code commit:** `c0f8c1a2d5c400d7ce7ac8f48daf353d6192d92a`
 **Repository:** https://github.com/TERMINATOROFFICIAL/ple-harness
 **Model:** `google-cloud/gemini-4-hydrogen`
 
@@ -8,13 +8,12 @@
 
 ## Validation Status
 
-**Kit check: PASSED** (submission.yaml, files, build, model probe, listen, smoke test)
+- Local tests: **102 unit + 7 integration passing** with mocked task-container operations.
+- `submission.yaml` validation and Docker image build: passing for this revision.
+- Full `kit check` model probe, listen, smoke, MCP, and the 29-task evaluation: pending model and dataset credentials.
 
-Smoke test result: `hello.txt` created, verified, integrity checks passed —
-`✅ VERIFIED: All deliverables passed independent review` (8 requests, 84s).
-
-Dev-set evaluation (29 tasks) and artifact generation are pending — blocked
-on model API quota (free tier: 20 requests/day).
+The earlier smoke-test report is historical and has not been independently reproduced for this revision.
+Verification is a separate role by default, not an independent model or deterministic engineering oracle.
 
 ---
 

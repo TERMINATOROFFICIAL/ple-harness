@@ -21,7 +21,7 @@ Three-role plan-verify loop:
       │                │                │
       │                ◀── Fix gaps ────┘ (up to 2 rounds)
       │
-      └──── Time budget: Plan 10%, Check 25% reserved ────┘
+      └──── Adaptive time budget: Plan 5–15%, Check 20–35% ────┘
 ```
 
 ## Tools
@@ -40,14 +40,14 @@ Three-role plan-verify loop:
 | `read_pdf` | Extract text from PDF (via pypdf in task container) |
 | `read_docx` | Extract paragraphs/tables from Word docs |
 | `read_xlsx` | Extract formulas + computed values from Excel |
-| `view_image` | Load images/PDF pages for multimodal models |
-| `read_image_ocr` | OCR scanned images/PDFs (Tesseract) |
+| `view_image` | Load images/PDF pages with DPI, crop, and size controls |
+| `read_image_ocr` | OCR scanned images/PDFs with bounded regions and truncation detection |
 
 ### Validation
 | Tool | Description |
 |------|-------------|
 | `check_deliverables` | Verify files exist, non-empty, and match expected format |
-| `validate_cad` | DXF/IFC geometry validation |
+| `validate_cad` | DXF/IFC file-integrity and geometry checks; not engineering compliance |
 | `verify_calc` | Safe AST-based expression evaluation (no arbitrary code execution) |
 
 ### Engineering
@@ -67,17 +67,18 @@ Three-role plan-verify loop:
 
 - **Streaming** with deadline-aware cutoff
 - **Parallel tool execution** (max 8 concurrent, semaphore-limited)
-- **Write dependency serialization** — same-file writes run sequentially
+- **Original-order scheduling** — same-file writes run sequentially;
+  independent reads and writes can run in parallel
 - **Context compaction** with protected engineering facts and image-aware truncation
 - **Model-adaptive threshold** based on learned context window
 - **Emergency mode** for oversized unread results and image payloads
 - **Retry with backoff** (5s → 120s)
 - **Fail-closed verification** (empty/timeout ≠ PASS)
-- **Verifier integrity checking** — md5 checksums of all files are
-  snapshotted before verification and verified unchanged afterward;
-  any modification triggers an INTEGRITY_VIOLATION status
+- **Planner/verifier integrity checking** — SHA-256 file checksums and symlink
+  targets are snapshotted before execution and verified unchanged afterward;
+  snapshot failure aborts planning or skips verification
 - **MCP readOnlyHint enforcement** — only tools explicitly marked
-  read-only by the server are allowed in read-only roles
+  read-only by the server run as reads; mutating and unknown MCP calls are barriers
 - **Adaptive time budgeting** based on weighted task-complexity analysis
 - **MCP image passthrough** — images from MCP servers reach the model
 
@@ -93,11 +94,17 @@ Structured engineering facts with provenance:
   "page": "S-201",
   "confidence": "high",
   "fact_type": "input",
-  "status": "unverified"
+  "element": "Beam A",
+  "location": "Level 2",
+  "revision": "Rev C",
+  "status": "extracted"
 }
 ```
 
 Facts are preserved across context compaction and included in summaries.
+Revision-based supersession requires matching document, element, location,
+and quantity plus a newer parseable revision. Marking a fact `verified`
+requires an evidence reference.
 
 ## Deliverables Checklist
 
@@ -125,11 +132,14 @@ keyword matching.
 | `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call |
 | `COMPACT_AT_TOKENS` | `120000` | Prompt token threshold for compaction |
 | `REASONING_EFFORT` | `max`/`high` | Reasoning level (auto-detected) |
+| `VERIFIER_MODEL` | `MODEL_NAME` | Optional separate verifier model where the model gateway permits it |
 
 ## Model
 
 Configured for `google-cloud/gemini-4-hydrogen`. Can be switched to any
 Google-sponsored model by updating `model_api` in `submission.yaml`.
+The verifier is a separate role but uses the same model by default; setting
+`VERIFIER_MODEL` selects a different model only where the gateway permits it.
 
 ## Files
 
@@ -140,7 +150,7 @@ Google-sponsored model by updating `model_api` in `submission.yaml`.
 | `taskbridge.py` | Serve protocol implementation |
 | `requirements.txt` | Pinned dependencies (openai, websockets) |
 | `submission.yaml` | Model declaration and build configuration |
-| `tests/` | Unit test suite (65 tests) + integration tests (3 tests) |
+| `tests/` | Unit test suite (102 tests) + integration tests (7 tests) |
 | `experiments/` | Experiment tracking |
 
 ## Testing
