@@ -196,6 +196,7 @@ docker run --rm --network none \
 | File format validation | 123 tests passed. PDF, Office, and ZIP checks use Python's standard library without requiring `file`. Corrupt ZIP submissions and mismatched image formats are reported to the agent. |
 | Context-window recovery | 125 tests passed. When the provider reports a smaller context window, the harness can retry with a reduced completion budget. If the reported prompt itself is too large, the harness compacts history. Tool schemas and prior tool calls contribute to the local estimate. |
 | Spreadsheet fallback | 126 tests passed. A reordered workbook fixture verifies that the standard-library reader follows worksheet relationships, distinguishes an absent cached result, and reports an unknown sheet. |
+| Snapshot error recovery | 127 tests passed. An evaluator error during an integrity snapshot now becomes a warning, allowing the verifier and repair flow to continue. The verifier receives the original task instruction once. |
 
 ## Run the official benchmark
 

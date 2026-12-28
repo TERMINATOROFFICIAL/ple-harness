@@ -1283,10 +1283,13 @@ for requested in requests:
         inside = False
     result[requested] = digest(path) if inside else 'outside'
 print(json.dumps(result, sort_keys=True))"""
-    result = await self.session.exec(
-        f"python3 -c {shlex.quote(script)} {shlex.quote(self.path('.'))} {shlex.quote(json.dumps(paths))}",
-        timeout_sec=60,
-    )
+    try:
+      result = await self.session.exec(
+          f"python3 -c {shlex.quote(script)} {shlex.quote(self.path('.'))} {shlex.quote(json.dumps(paths))}",
+          timeout_sec=60,
+      )
+    except taskbridge.TaskError as exc:
+      return None, f"snapshot request failed: {exc}"
     if result.get("timed_out"):
       return None, "snapshot timed out"
     if result.get("truncated"):
@@ -2629,7 +2632,6 @@ async def solve(session: taskbridge.Session) -> str:
   Fixed time shares are used until benchmark calibration is available.
   """
   total = session.time_left()
-  instruction = session.instruction
   plan_share = PLAN_SHARE
   check_share = CHECK_SHARE
 
@@ -2720,7 +2722,7 @@ async def solve(session: taskbridge.Session) -> str:
       await session.log(f"verifier integrity warning: {snap_err}")
     verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True, role="verifier")
     checklist_summary = shared.get_deliverables_summary()
-    review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
+    review = f"## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
     left = session.time_left()
     review_window = None if left is None else max(0, left - until(check_share / 2))

@@ -1025,6 +1025,17 @@ def test_snapshot_detects_deletion():
   assert "report.md" in result
 
 
+def test_snapshot_evaluator_error_is_an_integrity_warning():
+  session = MockSession()
+  session.exec = AsyncMock(side_effect=serve.taskbridge.TaskError("container unavailable"))
+  shared = serve.SharedState(session)
+
+  checksums, issue = run(shared.snapshot_checksums(["out/report.md"]))
+
+  assert checksums is None
+  assert issue == "snapshot request failed: container unavailable"
+
+
 def test_snapshot_ignores_scratch_files_outside_deliverables():
   session = MockSession()
   session.set_file("report.md", "content")
