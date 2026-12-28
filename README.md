@@ -11,7 +11,7 @@ Three-role plan-verify loop:
 ```
 ┌──────────┐     ┌──────────┐     ┌──────────┐
 │ PLANNER  │────▶│  WORKER  │────▶│ VERIFIER │
-│(read-only)│     │(all tools)│     │(read-only)│
+│(inspect) │     │(all tools)│     │(inspect) │
 └──────────┘     └──────────┘     └──────────┘
       │                │                │
       │                │                ▼
@@ -68,12 +68,17 @@ Three-role plan-verify loop:
 - **Streaming** with deadline-aware cutoff
 - **Parallel tool execution** (max 8 concurrent, semaphore-limited)
 - **Original-order scheduling** — same-file writes run sequentially;
-  independent reads and writes can run in parallel
+  independent reads or independent writes can run in parallel
 - **Context compaction** with protected engineering facts and image-aware truncation
 - **Model-adaptive threshold** based on learned context window
 - **Emergency mode** for oversized unread results and image payloads
 - **Retry with backoff** (5s → 120s)
 - **Fail-closed verification** (empty/timeout ≠ PASS)
+- **Planner fallback** sends the original task to the worker if planning
+  times out or the model API fails.
+- **Post-repair verification** reviews the updated deliverables when time
+  remains, including after the second repair. An unavailable verifier
+  preserves the worker's answer.
 - **Deliverable integrity warnings** — one aggregate SHA-256 digest per
   registered deliverable is compared before/after verification; snapshot or
   modification warnings do not abort the task or skip fix rounds
@@ -151,7 +156,7 @@ Verification status is logged and is not appended to the graded final answer.
 | `taskbridge.py` | Serve protocol implementation |
 | `requirements.txt` | Pinned dependencies (openai, websockets) |
 | `submission.yaml` | Model declaration and build configuration |
-| `tests/` | Unit test suite (107 tests) + integration tests (8 tests) |
+| `tests/` | Unit and integration tests |
 | `experiments/` | Experiment tracking |
 
 ## Testing
@@ -161,6 +166,30 @@ python -m pytest tests/ -v
 # Or:
 python tests/test_harness.py
 ```
+
+## Development log
+
+| Change | Local evidence |
+|--------|----------------|
+| Baseline at `5345377` | 115 tests passed. |
+| Bounded planner and fallback | 117 tests passed, including a stalled planner and a planner API failure. Planning wrap-up now fits within its allocation, and completed checklist registrations survive the fallback. |
+| Verifier recovery and post-repair checks | 119 tests passed. An interrupted verifier stream cannot reuse the worker's answer as its verdict. A provider failure preserves the worker's answer, and the final repair can receive a fresh check. |
+
+## Run the official benchmark
+
+Use the [Google PLE evaluation kit](https://github.com/google-research/ple) from a separate checkout. The evaluator requires Docker, Harbor 0.20.0 with `websockets`, a Hugging Face read token with access to the [gated task dataset](https://huggingface.co/datasets/google/physical-engineerings-last-exam), and a configured Google model proxy. Keep credentials in the environment or a local env file outside this repository. The official [evaluation guide](https://github.com/google-research/ple/blob/main/eval/README.md) describes judge configuration and resource requirements.
+
+From the PLE kit checkout, with `../ple-harness` pointing at this repo and `local.env` supplying the evaluation credentials:
+
+```bash
+uv tool install harbor==0.20.0 --with websockets
+uv run python -m kit check ../ple-harness --env-file local.env
+uv run python eval/run.py ../ple-harness --env-file local.env --tasks data-center-site-model,engineers-estimate-check --no-export
+uv run python eval/run.py ../ple-harness --env-file local.env
+uv run python -m kit check ../ple-harness --env-file local.env
+```
+
+For a baseline comparison, run the same tasks with the same model, judge, and concurrency on `5345377` and the candidate. Record the harness and dataset revisions, per-task scores, missing measurements, runtime, and token usage in `experiments/`. The local tests exercise harness behavior. Dev-set scores and the 29 submission artifacts are pending an official run.
 
 ## License
 

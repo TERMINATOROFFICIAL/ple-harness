@@ -944,7 +944,7 @@ class RoleAgent:
         await self.session.log(f"incomplete stream (attempt {incomplete_count}/{MAX_INCOMPLETE})")
         if incomplete_count >= MAX_INCOMPLETE:
           await self.session.log("too many incomplete streams, returning partial result")
-          return head or self.session.final_message or "Stream ended unexpectedly."
+          return (head or self.session.final_message) if final else ""
         # Brief backoff before retry
         await asyncio.sleep(2)
         continue
@@ -2676,7 +2676,7 @@ async def solve(session: taskbridge.Session) -> str:
 
   # Phase 3: Verifier + fix rounds
   verification_status = "NOT_VERIFIED"  # Track verification state
-  for _ in range(MAX_FIX_ROUNDS):
+  for round_index in range(MAX_FIX_ROUNDS + 1):
     if not time_for(until(check_share / 2)):
       break
     deliverable_paths = [
@@ -2689,7 +2689,19 @@ async def solve(session: taskbridge.Session) -> str:
     checklist_summary = shared.get_deliverables_summary()
     review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
-    verdict = await verifier.run(until(check_share / 2))
+    left = session.time_left()
+    review_window = None if left is None else max(0, left - until(check_share / 2))
+    review_wrap = 0 if review_window is None else min(WRAP_UP_SEC, review_window / 5)
+    try:
+      async with asyncio.timeout(review_window):
+        verdict = await verifier.run(until(check_share / 2) + review_wrap)
+    except TimeoutError:
+      verification_status = "NOT_VERIFIED_TIMEOUT"
+      break
+    except openai.APIError as exc:
+      await session.log(f"stage=verifier error={type(exc).__name__}")
+      verification_status = "NOT_VERIFIED_MODEL_ERROR"
+      break
     await session.log(f"stage=verifier complete chars={len(verdict)}")
     checksum_issue = await shared.verify_checksums_unchanged(checksums_before or {})
     if checksum_issue:
@@ -2699,10 +2711,12 @@ async def solve(session: taskbridge.Session) -> str:
     if is_pass:
       verification_status = "VERIFIED"
       break
+    verification_status = "GAPS_FOUND"
+    if round_index == MAX_FIX_ROUNDS:
+      break
     if not time_for(WRAP_UP_SEC):
       verification_status = "NOT_VERIFIED_TIMEOUT"
       break
-    verification_status = "GAPS_FOUND"
     gap_text = verdict if verdict.strip() else "(verifier returned no verdict - please double-check all deliverables)"
     if snap_err or checksum_issue:
       gap_text += "\nIntegrity warning: deliverable snapshot/check failed; please re-check the deliverables."
@@ -2711,6 +2725,7 @@ async def solve(session: taskbridge.Session) -> str:
         "content": f"A reviewer checked your files and found these gaps:\n{gap_text}\n\nFix them, then reply with your updated summary.",
     })
     summary = await worker.run(WRAP_UP_SEC, final=True) or summary
+    verification_status = "NOT_VERIFIED_AFTER_FIX"
 
   final = summary or session.final_message or "The harness did not produce a final answer."
   await session.log(f"verification_status={verification_status}")

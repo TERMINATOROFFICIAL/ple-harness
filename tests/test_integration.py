@@ -328,6 +328,8 @@ def test_verifier_integrity_warning_allows_fix_round():
           new=AsyncMock(side_effect=[
               ({"out/report.md": "old"}, None),
               ({"out/report.md": "new"}, None),
+              ({"out/report.md": "fixed"}, None),
+              ({"out/report.md": "fixed"}, None),
           ]),
       ),
   ):
@@ -337,7 +339,32 @@ def test_verifier_integrity_warning_allows_fix_round():
   assert len(worker_calls) == 2
   assert "verifier integrity warning" in "\n".join(session._logs)
   assert "INTEGRITY VIOLATION" not in result
-  assert "verification_status=GAPS_FOUND" in session._logs
+  assert "verification_status=VERIFIED" in session._logs
+
+
+def test_verifier_model_failure_preserves_worker_answer():
+  session = MockSession()
+
+  async def role_run(agent, until, final=False):
+    if agent.role == "verifier":
+      raise serve.openai.APIError("provider failure", request=None, body=None)
+    return agent.role
+
+  with patch.object(serve.RoleAgent, "run", role_run):
+    result = run(serve.solve(session))
+
+  assert result == "worker"
+  assert "verification_status=NOT_VERIFIED_MODEL_ERROR" in session._logs
+
+
+def test_incomplete_verifier_stream_does_not_reuse_worker_answer():
+  session = MockSession()
+  session.final_message = "PASS"
+  agent = serve.RoleAgent(session, serve.SharedState(session), [], "test", role="verifier")
+  agent.stream_completion = AsyncMock(return_value=serve.Reply())
+
+  with patch.object(asyncio, "sleep", new=AsyncMock()):
+    assert run(agent.run(until=0)) == ""
 
 
 def test_planner_timeout_still_runs_worker():
