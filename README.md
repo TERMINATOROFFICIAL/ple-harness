@@ -174,7 +174,8 @@ python tests/test_harness.py
 | Baseline at `5345377` | 115 tests passed. |
 | Bounded planner and fallback | 117 tests passed, including a stalled planner and a planner API failure. Planning wrap-up now fits within its allocation, and completed checklist registrations survive the fallback. |
 | Verifier recovery and post-repair checks | 119 tests passed. An interrupted verifier stream cannot reuse the worker's answer as its verdict. A provider failure preserves the worker's answer, and the final repair can receive a fresh check. |
-| Official kit validation | The manifest passed validation with kit revision `40357c9`. In the Cloud workspace, the upstream Docker builder stopped on a TLS certificate error while installing its own tools. Live smoke tests and dev-set grading remain pending. |
+| Official kit validation | Kit revision `40357c9` validated the manifest and built the 115 MiB bundle and Docker serve image for `3cf98cb`. A scratch copy of the kit mounted the Cloud CA for downloads and moved the cache into a writable directory. |
+| Docker protocol smoke test | The serve image accepted a WebSocket task, handled a streamed model tool call, wrote the expected bytes through the evaluator protocol, and sent a verified final response. The model and evaluator were local stubs. The official `kit check` stops at the model stage until `MODEL_PROXY_URL` and `MODEL_PROXY_KEY` are configured. Dev-set grading also requires gated dataset access. |
 
 ## Run the official benchmark
 
