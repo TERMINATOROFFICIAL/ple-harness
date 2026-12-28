@@ -177,6 +177,7 @@ python tests/test_harness.py
 | Official kit validation | Kit revision `40357c9` validated the manifest and built the 115 MiB bundle and Docker serve image for `3cf98cb`. A scratch copy of the kit mounted the Cloud CA for downloads and moved the cache into a writable directory. |
 | Docker protocol smoke test | The serve image accepted a WebSocket task, handled a streamed model tool call, wrote the expected bytes through the evaluator protocol, and sent a verified final response. The model and evaluator were local stubs. The official `kit check` stops at the model stage until `MODEL_PROXY_URL` and `MODEL_PROXY_KEY` are configured. Dev-set grading also requires gated dataset access. |
 | Model stream cleanup | 120 tests passed. A cancellation regression test confirms that a stalled model stream closes when its task is cancelled, releasing the HTTP response before the next role runs. |
+| Missing deliverable check | 121 tests passed. A missing registered path detected by the integrity snapshot blocks a verifier `PASS` and gives the worker the exact path to repair. A second review confirms the repaired output. |
 
 ## Run the official benchmark
 

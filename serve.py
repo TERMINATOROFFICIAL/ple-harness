@@ -2704,8 +2704,10 @@ async def solve(session: taskbridge.Session) -> str:
     checksum_issue = await shared.verify_checksums_unchanged(checksums_before or {})
     if checksum_issue:
       await session.log(f"verifier integrity warning: {checksum_issue}")
+    missing_paths = [path for path, digest in (checksums_before or {}).items()
+                     if digest == "missing"]
     normalized = verdict.strip("*_. \r\n\t").upper()
-    is_pass = normalized == "PASS" and not snap_err and not checksum_issue
+    is_pass = normalized == "PASS" and not snap_err and not checksum_issue and not missing_paths
     if is_pass:
       verification_status = "VERIFIED"
       break
@@ -2715,9 +2717,15 @@ async def solve(session: taskbridge.Session) -> str:
     if not time_for(WRAP_UP_SEC):
       verification_status = "NOT_VERIFIED_TIMEOUT"
       break
-    gap_text = verdict if verdict.strip() else "(verifier returned no verdict - please double-check all deliverables)"
+    gaps = []
+    if normalized != "PASS":
+      gaps.append(verdict if verdict.strip() else
+                  "(verifier returned no verdict - please double-check all deliverables)")
+    if missing_paths:
+      gaps.append("Registered deliverables missing at review: " + ", ".join(missing_paths))
     if snap_err or checksum_issue:
-      gap_text += "\nIntegrity warning: deliverable snapshot/check failed; please re-check the deliverables."
+      gaps.append("Integrity warning: deliverable snapshot/check failed; please re-check the deliverables.")
+    gap_text = "\n".join(gaps)
     worker.messages.append({
         "role": "user",
         "content": f"A reviewer checked your files and found these gaps:\n{gap_text}\n\nFix them, then reply with your updated summary.",
