@@ -191,6 +191,7 @@ docker run --rm --network none \
 | Missing deliverable check | 121 tests passed. A missing registered path detected by the integrity snapshot blocks a verifier `PASS` and gives the worker the exact path to repair. A second review confirms the repaired output. |
 | Repeatable container test | Checked in the Docker smoke test and reran it successfully against the image built from `e8ad9df`. The official kit also revalidated the manifest. |
 | Official evaluation preflight | Harbor 0.20.0 and Docker passed the kit preflight. The kit downloaded and validated four pilot task folders at dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. The full snapshot download was interrupted by an HTTP 503. The official live check still stops at missing model proxy settings. |
+| Official task container | Built and started the `data-center-site-model` task container from the pinned pilot download. Its six project input files were visible under `/app/files` with the expected `/filesystem` alias. This check exercised task setup before any model call or grading. |
 
 ## Run the official benchmark
 
