@@ -8,6 +8,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -816,7 +817,8 @@ class FallbackMockSession(MockSession):
     if "zipfile" in command and "sharedStrings" in command:
       return {"exit_code": 0, "output": "Fallback XLSX content", "timed_out": False}
     if "pdftoppm" in command:
-      return {"exit_code": 0, "output": base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20).decode(), "timed_out": False}
+      self.set_file(shlex.split(command)[-1] + ".png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 20)
+      return {"exit_code": 0, "output": "", "timed_out": False}
     return await super().exec(command, timeout_sec)
 
 
@@ -828,6 +830,40 @@ def test_read_pdf_fallback_to_pdftotext():
   result = run(shared.read_pdf("doc.pdf"))
   assert "Fallback PDF text content" in result, f"Expected pdftotext fallback, got: {result}"
   assert "pdftotext fallback" in result
+
+
+def test_read_pdf_rejects_invalid_page_numbers_before_exec():
+  session = MockSession()
+  session.exec = AsyncMock()
+  shared = serve.SharedState(session)
+  for pages in ([0], [-1], [True], ["1"]):
+    assert "positive 1-based integers" in run(shared.read_pdf("drawing.pdf", pages))
+  session.exec.assert_not_awaited()
+
+
+def test_pdf_fallback_preserves_page_extraction_failure():
+  import subprocess
+
+  session = MockSession()
+
+  async def execute(command, timeout_sec=120):
+    if "from pypdf import" in command:
+      return {"exit_code": 1, "output": "ModuleNotFoundError: pypdf"}
+    stub = (
+        'pdftotext() { if [ "$2" = 9 ]; then echo "page out of range" >&2; '
+        'return 99; fi; echo "successful page"; }\n'
+    )
+    completed = subprocess.run(
+        ["bash", "-c", stub + command], capture_output=True, text=True, check=False,
+    )
+    return {"exit_code": completed.returncode, "output": completed.stdout + completed.stderr}
+
+  session.exec = execute
+  shared = serve.SharedState(session)
+  result = run(shared.read_pdf("drawing.pdf", [9, 1]))
+  assert result.startswith("error: pdftotext failed (exit 99)")
+  assert "page out of range" in result
+  assert "successful page" not in result
 
 
 def test_read_docx_fallback_to_stdlib():
@@ -848,6 +884,69 @@ def test_read_xlsx_fallback_to_stdlib():
   result = run(shared.read_xlsx("calc.xlsx"))
   assert "Fallback XLSX content" in result, f"Expected stdlib fallback, got: {result}"
   assert "stdlib fallback" in result
+
+
+def test_read_xlsx_fallback_follows_workbook_relationships():
+  import shlex
+  import subprocess
+  import zipfile
+
+  ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  with tempfile.TemporaryDirectory() as temp:
+    path = Path(temp) / "calculations.xlsx"
+    with zipfile.ZipFile(path, "w") as archive:
+      archive.writestr("xl/workbook.xml", f"""
+        <workbook xmlns="{ns}" xmlns:r="{rel}"><sheets>
+          <sheet name="Summary" sheetId="2" r:id="rId2"/>
+          <sheet name="Inputs" sheetId="1" r:id="rId1"/>
+        </sheets></workbook>""")
+      archive.writestr("xl/_rels/workbook.xml.rels", f"""
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>
+          <Relationship Id="rId2" Type="{rel}/worksheet" Target="/xl/worksheets/sheet2.xml"/>
+        </Relationships>""")
+      archive.writestr("xl/worksheets/sheet1.xml", f"""
+        <worksheet xmlns="{ns}"><sheetData><row r="1">
+          <c r="A1"><v>999</v></c>
+        </row></sheetData></worksheet>""")
+      archive.writestr("xl/worksheets/sheet2.xml", f"""
+        <worksheet xmlns="{ns}"><sheetData><row r="1">
+          <c r="A1"><f>2*3</f><v>6</v></c>
+          <c r="B1"><f>A1+1</f><v/></c>
+        </row><row r="7">
+          <c r="A7"><v>421</v></c>
+        </row></sheetData></worksheet>""")
+    session = MockSession()
+
+    async def execute_extractor(command, timeout_sec=120):
+      args = shlex.split(command)
+      if "from openpyxl" in args[2]:
+        return {"exit_code": 1, "output": "ModuleNotFoundError: openpyxl"}
+      completed = subprocess.run(
+          [sys.executable, *args[1:]], capture_output=True, text=True, check=False,
+      )
+      return {"exit_code": completed.returncode, "output": completed.stdout + completed.stderr}
+
+    session.exec = execute_extractor
+    shared = serve.SharedState(session)
+    result = run(shared.read_xlsx(str(path), "Summary"))
+    assert "A1==2*3 -> 6" in result
+    assert "B1==A1+1 -> (no cached value)" in result
+    assert "999" not in result
+    assert "worksheet not found: Missing" in run(shared.read_xlsx(str(path), "Missing"))
+    limited = run(shared.read_xlsx(str(path), "Summary", rows=[6, 7]))
+    assert "A7=421" in limited
+    assert "A1=" not in limited
+
+
+def test_read_xlsx_rejects_invalid_row_ranges_before_exec():
+  session = MockSession()
+  session.exec = AsyncMock()
+  shared = serve.SharedState(session)
+  for rows in ([0, 10], [4, 3], [True, 10], [1], [1, 1_048_577]):
+    assert "rows must be" in run(shared.read_xlsx("table.xlsx", rows=rows))
+  session.exec.assert_not_awaited()
 
 
 def test_view_image_pdf_fallback_to_pdftoppm():
@@ -974,6 +1073,17 @@ def test_snapshot_detects_deletion():
   assert result is not None
   assert "deleted" in result
   assert "report.md" in result
+
+
+def test_snapshot_evaluator_error_is_an_integrity_warning():
+  session = MockSession()
+  session.exec = AsyncMock(side_effect=serve.taskbridge.TaskError("container unavailable"))
+  shared = serve.SharedState(session)
+
+  checksums, issue = run(shared.snapshot_checksums(["out/report.md"]))
+
+  assert checksums is None
+  assert issue == "snapshot request failed: container unavailable"
 
 
 def test_snapshot_ignores_scratch_files_outside_deliverables():
@@ -1661,13 +1771,17 @@ def test_view_image_pdf_region_argument_is_not_json_quoted():
   session.set_file("drawing.pdf", b"%PDF-1.4 fake")
   shared = serve.SharedState(session)
   captured = {}
+  png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 120_000
 
   async def mock_exec(command, timeout_sec=120):
     if command.startswith("file "):
       return {"exit_code": 0, "output": "PDF document", "timed_out": False, "truncated": False}
     if "fitz" in command:
       captured["command"] = command
-      return {"exit_code": 0, "output": "aGVsbG8=", "timed_out": False, "truncated": False}
+      session.set_file(shlex.split(command)[-1], png)
+      return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
+    if command.startswith("rm -f -- "):
+      captured["cleanup"] = shlex.split(command)[-1]
     return await original_exec(command, timeout_sec)
 
   original_exec = session.exec
@@ -1684,6 +1798,8 @@ def test_view_image_pdf_region_argument_is_not_json_quoted():
   assert parts[6] == "100,200,300,400"
   assert parts[7] == "800"
   assert parts[8] == "600"
+  assert base64.b64decode(result["_image_b64"]) == png
+  assert captured["cleanup"] == parts[9]
 
 
 def test_view_image_pdftoppm_fallback_honors_region_and_dimensions():
@@ -1699,7 +1815,8 @@ def test_view_image_pdftoppm_fallback_honors_region_and_dimensions():
       return {"exit_code": 1, "output": "ModuleNotFoundError: No module named 'fitz'", "timed_out": False, "truncated": False}
     if "pdftoppm" in command:
       captured["command"] = command
-      return {"exit_code": 0, "output": "aGVsbG8=", "timed_out": False, "truncated": False}
+      session.set_file(shlex.split(command)[-1] + ".png", b"\x89PNG\r\n\x1a\n")
+      return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
     return await original_exec(command, timeout_sec)
 
   original_exec = session.exec
@@ -2000,7 +2117,7 @@ def test_pdf_format_validation_uses_stdlib_header_check():
 
   async def mock_exec(command, timeout_sec=120):
     if "file -b" in command:
-      return {"exit_code": 0, "output": "PDF document", "timed_out": False, "truncated": False}
+      raise AssertionError("PDF validation should not require file(1)")
     if "python3" in command and "header" in command:
       captured["command"] = command
       return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
@@ -2033,7 +2150,7 @@ def test_docx_format_validation_runs_without_python_docx():
 
   async def mock_exec(command, timeout_sec=120):
     if "file -b" in command:
-      return {"exit_code": 0, "output": "Microsoft Word 2007+", "timed_out": False, "truncated": False}
+      raise AssertionError("DOCX validation should not require file(1)")
     if "python3" in command and "zipfile" in command:
       captured["command"] = command
       return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
@@ -2059,6 +2176,40 @@ def test_docx_format_validation_runs_without_python_docx():
   finally:
     os.unlink(path)
   assert completed.returncode == 0, completed.stderr
+
+
+def test_deliverable_validation_rejects_truncated_zip():
+  import shlex
+  import subprocess
+  import zipfile
+
+  with tempfile.TemporaryDirectory() as temp:
+    path = Path(temp) / "submission.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+      archive.writestr("report.txt", "engineering report")
+    session = MockSession()
+
+    async def execute_validator(command, timeout_sec=120):
+      args = shlex.split(command)
+      assert args[:2] == ["python3", "-c"]
+      completed = subprocess.run(
+          [sys.executable, *args[1:]], capture_output=True, text=True, check=False,
+      )
+      return {"exit_code": completed.returncode, "output": completed.stderr}
+
+    session.exec = execute_validator
+    shared = serve.SharedState(session)
+    assert run(shared._validate_file_format(str(path), ".ZIP")) is None
+    path.write_bytes(path.read_bytes()[:-12])
+    assert "ZIP is corrupt" in run(shared._validate_file_format(str(path), "zip"))
+
+
+def test_deliverable_validation_requires_expected_image_type():
+  session = MockSession()
+  session.exec = AsyncMock(return_value={"exit_code": 0, "output": "image/jpeg\n"})
+  shared = serve.SharedState(session)
+  assert run(shared._validate_file_format("/app/photo.jpg", "jpg")) is None
+  assert "expected image/png" in run(shared._validate_file_format("/app/photo.png", "png"))
 
 
 # === Run all tests ===

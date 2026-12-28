@@ -1,6 +1,6 @@
 # PLE Harness: Plan-Verify Architecture with Protected Engineering Facts
 
-**Harness code commit:** `057d08b77b8fda117a716967b76bf5cb77fdd052`
+**Locally tested harness revision:** `ffe4a09`
 **Repository:** https://github.com/TERMINATOROFFICIAL/ple-harness
 **Model:** `google-cloud/gemini-4-hydrogen`
 
@@ -8,21 +8,21 @@
 
 ## Validation Status
 
-- Local tests: **107 unit + 8 integration passing** with mocked task-container operations, including PDF script compilation, 1,200-file scoped snapshots, short-task tool access, and verifier-warning fix rounds.
-- `submission.yaml` validation and Docker image build: passing for this revision.
-- Full `kit check` model probe, listen, smoke, MCP, and the 29-task evaluation: pending model and dataset credentials.
+- Local suite: **127 tests passed**, up from 115 at baseline `5345377`. The added regressions cover deadlines, provider failures, stream cleanup, missing deliverables, package integrity, context budgets, and spreadsheet extraction.
+- The official kit validated `submission.yaml` and built the Docker image for `ffe4a09`. A WebSocket smoke test with a stub model passed against that image. The [README](README.md) records the test commands.
+- Harbor and Docker passed the official preflight. Four official tasks are staged at dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`, and the civil pilot task container started successfully.
+- The live model check, scored baseline comparison, and full artifact export remain pending.
 
-The earlier smoke-test report is historical and has not been independently reproduced for this revision.
-Verification is a separate role by default, not an independent model or deterministic engineering oracle. Status is logged rather than appended to the graded final answer.
+Verification runs as a separate role using the same model by default. Its status goes to the task log. The final answer summarizes the work and deliverables for the grader.
 
 ---
 
 ## Headline Finding
 
-*[To be filled after baseline evaluation]*
-
-A plan-verify architecture with protected engineering facts and deterministic
-validation tools improves [X%] over a single-loop baseline on the PLE dev set.
+The local regressions show that the worker can proceed when planning stalls
+and that verification can request a repair for a missing deliverable. The
+effect on scored engineering tasks will be measured with the paired pilot
+documented in the README.
 
 ---
 

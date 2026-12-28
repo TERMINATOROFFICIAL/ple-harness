@@ -328,6 +328,8 @@ def test_verifier_integrity_warning_allows_fix_round():
           new=AsyncMock(side_effect=[
               ({"out/report.md": "old"}, None),
               ({"out/report.md": "new"}, None),
+              ({"out/report.md": "fixed"}, None),
+              ({"out/report.md": "fixed"}, None),
           ]),
       ),
   ):
@@ -337,7 +339,162 @@ def test_verifier_integrity_warning_allows_fix_round():
   assert len(worker_calls) == 2
   assert "verifier integrity warning" in "\n".join(session._logs)
   assert "INTEGRITY VIOLATION" not in result
-  assert "verification_status=GAPS_FOUND" in session._logs
+  assert "verification_status=VERIFIED" in session._logs
+
+
+def test_verifier_model_failure_preserves_worker_answer():
+  session = MockSession()
+
+  async def role_run(agent, until, final=False):
+    if agent.role == "verifier":
+      raise serve.openai.APIError("provider failure", request=None, body=None)
+    return agent.role
+
+  with patch.object(serve.RoleAgent, "run", role_run):
+    result = run(serve.solve(session))
+
+  assert result == "worker"
+  assert "verification_status=NOT_VERIFIED_MODEL_ERROR" in session._logs
+
+
+def test_missing_registered_deliverable_overrides_model_pass():
+  session = MockSession()
+  worker_feedback = []
+
+  async def role_run(agent, until, final=False):
+    if agent.role == "planner":
+      agent.shared.register_deliverable("out/report.md", "md")
+      return "write report"
+    if agent.role == "verifier":
+      return "PASS"
+    message = agent.messages[-1]["content"]
+    if "found these gaps" in message:
+      worker_feedback.append(message)
+      session.set_file("out/report.md", "Repaired report")
+      return "created the report"
+    return "initial response"
+
+  with patch.object(serve.RoleAgent, "run", role_run):
+    result = run(serve.solve(session))
+
+  assert result == "created the report"
+  assert len(worker_feedback) == 1
+  assert "Registered deliverables missing at review: out/report.md" in worker_feedback[0]
+  assert "verification_status=VERIFIED" in session._logs
+
+
+def test_incomplete_verifier_stream_does_not_reuse_worker_answer():
+  session = MockSession()
+  session.final_message = "PASS"
+  agent = serve.RoleAgent(session, serve.SharedState(session), [], "test", role="verifier")
+  agent.stream_completion = AsyncMock(return_value=serve.Reply())
+
+  with patch.object(asyncio, "sleep", new=AsyncMock()):
+    assert run(agent.run(until=0)) == ""
+
+
+def test_cancelling_model_read_closes_stream():
+  async def check():
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    class BlockingStream(MockStream):
+      async def __anext__(self):
+        started.set()
+        await asyncio.Future()
+
+      async def __aexit__(self, *args):
+        closed.set()
+
+    session = MockSession()
+    agent = serve.RoleAgent(session, serve.SharedState(session), [], "test")
+    with patch.object(serve.client.chat.completions, "create",
+                      new=AsyncMock(return_value=BlockingStream([]))):
+      async with asyncio.timeout(1):
+        task = asyncio.create_task(agent.stream_completion([]))
+        try:
+          await started.wait()
+        finally:
+          task.cancel()
+          await asyncio.gather(task, return_exceptions=True)
+      assert task.cancelled()
+      assert closed.is_set()
+
+  run(check())
+
+
+def test_context_error_retries_with_smaller_completion():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "system")
+  error = serve.openai.APIError(
+      "maximum context length is 8192, request contains 1500 input tokens",
+      request=None, body=None,
+  )
+  error.status_code = 400
+  response = MockStream([make_chunk("answer", finish_reason="stop")])
+  create = AsyncMock(side_effect=[error, response])
+  with patch.object(serve.client.chat.completions, "create", create):
+    run(agent.setup(""))
+    assert run(agent.run(until=0)) == "answer"
+
+  first, retry = [call.kwargs["max_completion_tokens"] for call in create.call_args_list]
+  assert first == serve.MAX_OUTPUT_TOKENS
+  assert serve.MIN_OUTPUT < retry < 8192 - serve.CONTEXT_MARGIN
+  assert shared.context_window == 8192
+
+
+def test_context_error_compacts_when_reported_prompt_exceeds_window():
+  session = MockSession()
+  agent = serve.RoleAgent(session, serve.SharedState(session), [], "system")
+  error = serve.openai.APIError(
+      "maximum context length is 8192, request contains 9000 input tokens",
+      request=None, body=None,
+  )
+  error.status_code = 400
+  agent.compact = AsyncMock(return_value=True)
+
+  assert run(agent.recover(error, iter(()), 0))
+  agent.compact.assert_awaited_once_with(force=True, emergency=False)
+
+
+def test_planner_timeout_still_runs_worker():
+  session = MockSession()
+  session._time_left = 1
+  roles = []
+
+  async def role_run(agent, until, final=False):
+    roles.append(agent.role)
+    if agent.role == "planner":
+      await asyncio.Event().wait()
+    return "worker completed without a plan"
+
+  with (
+      patch.object(serve, "PLAN_SHARE", 0.02),
+      patch.object(serve.RoleAgent, "run", role_run),
+  ):
+    result = run(serve.solve(session))
+
+  assert roles == ["planner", "worker"]
+  assert result == "worker completed without a plan"
+  assert "stage=plan timeout; continuing to worker" in session._logs
+
+
+def test_planner_model_failure_still_runs_worker():
+  session = MockSession()
+  session._time_left = 1
+
+  async def role_run(agent, until, final=False):
+    if agent.role == "planner":
+      raise serve.openai.APIError("provider failure", request=None, body=None)
+    assert agent.messages[-1]["content"] == session.instruction
+    return "worker recovery"
+
+  with patch.object(serve.RoleAgent, "run", role_run):
+    result = run(serve.solve(session))
+
+  assert result == "worker recovery"
+  assert "stage=plan error=APIError; continuing to worker" in session._logs
 
 
 if __name__ == "__main__":

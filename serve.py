@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import posixpath
@@ -99,6 +100,8 @@ A plan for the task follows the task; use it, and correct it where the files sho
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
+- Locate the supplied project inputs, templates, and local checks before writing deliverables. Check which tools are already installed. If an optional package is absent, use the built-in document fallbacks, local MCP tools, or the Python standard library.
+- Use page, crop, and row selections when drawings or spreadsheets exceed the output limit. A workbook's saved calculation result may be missing or stale. Recompute values needed for the deliverable.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - Distinguish given information, derived values, and your assumptions. Record units for every quantity.
 - Satisfy all hard constraints (safety, feasibility) before optimizing any objective.
@@ -237,6 +240,8 @@ DOC_TOOLS = [
         ["path"],
         path={"type": "string", "description": "Path to the .xlsx file"},
         sheet={"type": "string", "description": "Optional: specific sheet name to read"},
+        rows={"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+              "description": "Optional: first and last worksheet row, inclusive and 1-based"},
     ),
     tool(
         "check_deliverables",
@@ -558,22 +563,20 @@ class RoleAgent:
           stream=True,
           stream_options={"include_usage": True},
           reasoning_effort=EFFORT,
-          max_completion_tokens=MAX_OUTPUT_TOKENS,
+          max_completion_tokens=self.completion_budget(messages, tools_enabled=tool_choice == "auto"),
       )
-      async for chunk in stream:
-        reply.usage = chunk.usage or reply.usage
-        if not chunk.choices:
-          continue
-        delta = chunk.choices[0].delta
-        reply.finish = chunk.choices[0].finish_reason or reply.finish
-        reply.text += delta.content or ""
-        for part in delta.tool_calls or []:
-          reply.add_call(part)
+      async with stream:
+        async for chunk in stream:
+          reply.usage = chunk.usage or reply.usage
+          if not chunk.choices:
+            continue
+          delta = chunk.choices[0].delta
+          reply.finish = chunk.choices[0].finish_reason or reply.finish
+          reply.text += delta.content or ""
+          for part in delta.tool_calls or []:
+            reply.add_call(part)
 
-    try:
-      await asyncio.wait_for(read(), None if left is None else left - reserve)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-      raise
+    await asyncio.wait_for(read(), None if left is None else left - reserve)
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await self.session.usage(
@@ -587,11 +590,11 @@ class RoleAgent:
       self.prompt_tokens = self.estimate_prompt_tokens()
     return reply
 
-  def estimate_prompt_tokens(self) -> int:
+  def estimate_prompt_tokens(self, messages=None) -> int:
     """Estimates prompt token count.
 
-    Uses actual usage data when available (set via learn_context or
-    stream_completion). Otherwise, falls back to a heuristic:
+    Estimates the messages locally so newly added tool results count before
+    the next model call. Uses these heuristics:
     - Text content: ~4 JSON characters per token
     - Image content: ~750 base64 characters per token (conservative
       estimate for vision patch tokenization; actual consumption
@@ -601,7 +604,7 @@ class RoleAgent:
     known from provider usage metadata.
     """
     total = 0
-    for m in self.messages:
+    for m in self.messages if messages is None else messages:
         content = m.get("content")
         if isinstance(content, str):
             total += len(content) // 4
@@ -619,9 +622,19 @@ class RoleAgent:
                     total += b64_len // 750
                 elif part.get("type") == "tool_use":
                     total += len(json.dumps(part)) // 4
-        elif content is None and m.get("tool_calls"):
+        if m.get("tool_calls"):
             total += len(json.dumps(m["tool_calls"])) // 4
     return total
+
+  def completion_budget(self, messages, tools_enabled=True) -> int:
+    """Leave space for the prompt and tool schemas in a known context window."""
+    if not self.shared.context_window:
+      return MAX_OUTPUT_TOKENS
+    prompt = self.estimate_prompt_tokens(messages)
+    if tools_enabled and self.tools:
+      prompt += len(json.dumps(self.tools)) // 4
+    available = self.shared.context_window - prompt - CONTEXT_MARGIN
+    return min(MAX_OUTPUT_TOKENS, max(MIN_OUTPUT, available))
 
   def learn_context(self, error: str) -> bool:
     """Extracts context window and prompt token counts from error message."""
@@ -878,7 +891,16 @@ class RoleAgent:
     status = getattr(exc, "status_code", None)
     error_str = str(exc)
     if status == 400 and CONTEXT_FULL.search(error_str):
-      self.learn_context(error_str)
+      previous_budget = self.completion_budget(self.messages)
+      reported_prompt = self.learn_context(error_str)
+      new_budget = self.completion_budget(self.messages)
+      prompt_fits = (
+          not reported_prompt
+          or self.prompt_tokens + CONTEXT_MARGIN + MIN_OUTPUT < self.shared.context_window
+      )
+      if prompt_fits and MIN_OUTPUT < new_budget < previous_budget:
+        await self.session.log(f"context: reduced completion budget to {new_budget} tokens")
+        return True
       # Track consecutive context-full errors to escalate to emergency mode
       if not hasattr(self, "_context_full_count"):
         self._context_full_count = 0
@@ -944,7 +966,7 @@ class RoleAgent:
         await self.session.log(f"incomplete stream (attempt {incomplete_count}/{MAX_INCOMPLETE})")
         if incomplete_count >= MAX_INCOMPLETE:
           await self.session.log("too many incomplete streams, returning partial result")
-          return head or self.session.final_message or "Stream ended unexpectedly."
+          return (head or self.session.final_message) if final else ""
         # Brief backoff before retry
         await asyncio.sleep(2)
         continue
@@ -1266,10 +1288,13 @@ for requested in requests:
         inside = False
     result[requested] = digest(path) if inside else 'outside'
 print(json.dumps(result, sort_keys=True))"""
-    result = await self.session.exec(
-        f"python3 -c {shlex.quote(script)} {shlex.quote(self.path('.'))} {shlex.quote(json.dumps(paths))}",
-        timeout_sec=60,
-    )
+    try:
+      result = await self.session.exec(
+          f"python3 -c {shlex.quote(script)} {shlex.quote(self.path('.'))} {shlex.quote(json.dumps(paths))}",
+          timeout_sec=60,
+      )
+    except taskbridge.TaskError as exc:
+      return None, f"snapshot request failed: {exc}"
     if result.get("timed_out"):
       return None, "snapshot timed out"
     if result.get("truncated"):
@@ -1801,6 +1826,10 @@ except Exception as e:
     Uses sys.argv to pass the path safely, avoiding Python source injection.
     Falls back to pdftotext (poppler-utils) if pypdf is not installed.
     """
+    if pages is not None and (
+        not isinstance(pages, list) or any(type(page) is not int or page < 1 for page in pages)
+    ):
+      return "error: PDF pages must be a list of positive 1-based integers."
     full_path = self.path(path)
     pages_json = json.dumps(pages) if pages else "null"
     script = (
@@ -1810,7 +1839,9 @@ except Exception as e:
         "pages = json.loads(sys.argv[2]); "
         "r = PdfReader(path); "
         "total = len(r.pages); "
-        "selected = [p-1 for p in pages if 1 <= p <= total] if pages else list(range(total)); "
+        "invalid = [p for p in pages or [] if p > total]; "
+        "sys.exit(f'pages {invalid} out of range; PDF has {total} pages') if invalid else None; "
+        "selected = [p-1 for p in pages] if pages else list(range(total)); "
         "[print(f'--- Page {i+1} ---\\n' + (r.pages[i].extract_text() or '(no text - scanned image)')) for i in selected]"
     )
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(pages_json)}"
@@ -1826,16 +1857,23 @@ except Exception as e:
       # Fallback: try pdftotext (poppler-utils)
       quoted = shlex.quote(full_path)
       if pages:
-        page_args = " ".join(f"-f {p} -l {p}" for p in pages)
-        fallback_cmd = f"for p in {' '.join(str(x) for x in pages)}; do echo \"--- Page $p ---\"; pdftotext -f $p -l $p -layout {quoted} - 2>/dev/null; done"
+        page_list = " ".join(str(page) for page in pages)
+        fallback_cmd = (
+            f'for p in {page_list}; do printf -- "--- Page %s ---\\n" "$p"; '
+            f'pdftotext -f "$p" -l "$p" -layout {quoted} - || exit "$?"; done'
+        )
       else:
-        fallback_cmd = f"pdftotext -layout {quoted} - 2>/dev/null"
+        fallback_cmd = f"pdftotext -layout {quoted} -"
       fb = await self.session.exec(fallback_cmd, timeout_sec=60)
       if fb.get("truncated"):
         return "error: PDF text extraction (pdftotext fallback) output was truncated by the output size limit. Try specific pages."
       if fb.get("exit_code") == 0 and fb.get("output", "").strip():
         return fb["output"] + "\n\n(note: extracted via pdftotext fallback; pypdf not available)"
-      return "error: neither pypdf nor pdftotext is available in the task container. Cannot extract PDF text."
+      if fb.get("exit_code") == 0:
+        return "(no extractable PDF text; try view_image or read_image_ocr)"
+      if fb.get("exit_code") == 127:
+        return "error: neither pypdf nor pdftotext is available in the task container. Cannot extract PDF text."
+      return f"error: pdftotext failed (exit {fb.get('exit_code')}): {fb.get('output', '').strip()}"
     return f"error: {output or 'PDF parsing failed'}"
 
   async def read_docx(self, path: str) -> str:
@@ -1884,98 +1922,134 @@ except Exception as e:
       return "error: neither python-docx nor stdlib extraction worked. Cannot read DOCX."
     return f"error: {output or 'docx parsing failed'}"
 
-  async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
+  async def read_xlsx(self, path: str, sheet: str | None = None,
+                      rows: list[int] | None = None) -> str:
     """Extracts data from an Excel spreadsheet using python3 in the task container.
 
-    Shows both formulas and computed values. Uses sys.argv for safe path passing.
+    Shows formulas and saved calculation results. Uses sys.argv for safe path passing.
     Falls back to stdlib zipfile + XML parsing if openpyxl is not installed.
     """
+    if rows is not None and (
+        not isinstance(rows, list) or len(rows) != 2
+        or any(type(row) is not int for row in rows)
+        or not 1 <= rows[0] <= rows[1] <= 1_048_576
+    ):
+      return "error: rows must be [first, last] with 1 <= first <= last <= 1048576."
     full_path = self.path(path)
-    sheet_json = json.dumps(sheet) if sheet else "null"
-    script = (
-        "import sys, json; "
-        "from openpyxl import load_workbook; "
-        "path = sys.argv[1]; "
-        "sheet = json.loads(sys.argv[2]); "
-        "wb_f = load_workbook(path, data_only=False); "
-        "wb_v = load_workbook(path, data_only=True); "
-        "sheets = [sheet] if sheet else wb_f.sheetnames; "
-        "exec('''"
-        "for sn in sheets:\\n"
-        "    print(f'=== Sheet: {sn} ===')\\n"
-        "    ws_f, ws_v = wb_f[sn], wb_v[sn]\\n"
-        "    for row in ws_f.iter_rows():\\n"
-        "        vals = []\\n"
-        "        for c in row:\\n"
-        "            if c.value is not None:\\n"
-        "                v = ws_v[c.coordinate].value\\n"
-        "                if isinstance(c.value, str) and c.value.startswith('='):\\n"
-        "                    vals.append(f'{c.coordinate}={c.value} -> {v}')\\n"
-        "                else:\\n"
-        "                    vals.append(f'{c.coordinate}={c.value}')\\n"
-        "        if vals:\\n"
-        "            print(' | '.join(vals))\\n"
-        "'''"
-        ")"
-    )
-    cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(sheet_json)}"
+    args = f"{shlex.quote(full_path)} {shlex.quote(json.dumps([sheet, rows]))}"
+    script = """import json
+import sys
+from openpyxl import load_workbook
+
+path = sys.argv[1]
+requested, bounds = json.loads(sys.argv[2])
+first, last = bounds or (None, None)
+formulas = load_workbook(path, data_only=False, read_only=True)
+values = load_workbook(path, data_only=True, read_only=True)
+worksheets = {sheet.title: sheet for sheet in formulas.worksheets}
+if requested and requested not in worksheets:
+    sys.exit(f'worksheet not found: {requested}')
+
+for name in [requested] if requested else worksheets:
+    print(f'=== Sheet: {name} ===')
+    formula_rows = worksheets[name].iter_rows(min_row=first, max_row=last)
+    value_rows = values[name].iter_rows(min_row=first, max_row=last, values_only=True)
+    for formula_row, value_row in zip(formula_rows, value_rows):
+        cells = []
+        for cell, value in zip(formula_row, value_row):
+            if cell.value is None:
+                continue
+            if cell.data_type == 'f':
+                expression = getattr(cell.value, 'text', cell.value)
+                cached = value if value is not None else '(no cached value)'
+                cells.append(f'{cell.coordinate}={expression} -> {cached}')
+            else:
+                cells.append(f'{cell.coordinate}={cell.value}')
+        if cells:
+            print(' | '.join(cells))
+formulas.close()
+values.close()"""
+    cmd = f"python3 -c {shlex.quote(script)} {args}"
     result = await self.session.exec(cmd, timeout_sec=60)
     if result.get("truncated"):
-      return "error: XLSX extraction output was truncated by the output size limit. The spreadsheet may be too large. Try reading specific sheets."
+      return "error: XLSX extraction output was truncated. Try reading one sheet or a smaller row range."
     if result.get("exit_code") == 0:
       return result.get("output", "(empty spreadsheet)")
     output = result.get("output", "")
     if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
       # Fallback: stdlib-only XLSX extraction (zipfile + xml.etree)
-      fallback_script = (
-          "import sys, zipfile, re, json; "
-          "import xml.etree.ElementTree as ET; "
-          "NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'; "
-          "z = zipfile.ZipFile(sys.argv[1]); "
-          "# Shared strings\n"
-          "shared = [];\n"
-          "if 'xl/sharedStrings.xml' in z.namelist():\n"
-          "    root = ET.fromstring(z.read('xl/sharedStrings.xml'));\n"
-          "    for si in root.findall(NS+'si'):\n"
-          "        shared.append(''.join(t.text or '' for t in si.iter(NS+'t')));\n"
-          "# Workbook sheets\n"
-          "wb = ET.fromstring(z.read('xl/workbook.xml'));\n"
-          "sheets = [(s.get('name'), s.get('sheetId')) for s in wb.iter(NS+'sheet')];\n"
-          "requested = json.loads(sys.argv[2]);\n"
-          "for idx, (name, sid) in enumerate(sheets, 1):\n"
-          "    if requested and name != requested: continue\n"
-          "    print(f'=== Sheet: {name} ===');\n"
-          "    sheet_file = f'xl/worksheets/sheet{idx}.xml';\n"
-          "    if sheet_file not in z.namelist(): continue\n"
-          "    sroot = ET.fromstring(z.read(sheet_file));\n"
-          "    for row in sroot.iter(NS+'row'):\n"
-          "        vals = [];\n"
-          "        for c in row.findall(NS+'c'):\n"
-          "            ref = c.get('r'); t = c.get('t');\n"
-          "            v = c.find(NS+'v'); f = c.find(NS+'f');\n"
-          "            is_el = c.find(NS+'is');\n"
-          "            val = None;\n"
-          "            if t == 's' and v is not None:\n"
-          "                val = shared[int(v.text)];\n"
-          "            elif t == 'inlineStr' and is_el is not None:\n"
-          "                val = ''.join(x.text or '' for x in is_el.iter(NS+'t'));\n"
-          "            elif v is not None:\n"
-          "                val = v.text;\n"
-          "            if f is not None:\n"
-          "                vals.append(f'{ref}={f.text} -> {val}');\n"
-          "            elif val is not None:\n"
-          "                vals.append(f'{ref}={val}');\n"
-          "        if vals: print(' | '.join(vals));"
-      )
+      fallback_script = """import json
+import posixpath
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+
+NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+REL_ID = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+requested, bounds = json.loads(sys.argv[2])
+first, last = bounds or (1, 1048576)
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    shared = []
+    if 'xl/sharedStrings.xml' in archive.namelist():
+        strings = ET.fromstring(archive.read('xl/sharedStrings.xml'))
+        shared = [
+            ''.join(t.text or '' for t in item.iter(NS + 't'))
+            for item in strings.findall(NS + 'si')
+        ]
+
+    workbook = ET.fromstring(archive.read('xl/workbook.xml'))
+    relationships = ET.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+    worksheets = {
+        rel.get('Id'): rel.get('Target')
+        for rel in relationships
+        if rel.get('Type', '').endswith('/worksheet')
+        and rel.get('TargetMode') != 'External'
+    }
+    found = False
+    for sheet in workbook.iter(NS + 'sheet'):
+        name = sheet.get('name')
+        target = worksheets.get(sheet.get(REL_ID))
+        if not target or (requested and requested != name):
+            continue
+        found = True
+        part = posixpath.normpath(posixpath.join('xl', target)).lstrip('/')
+        root = ET.fromstring(archive.read(part))
+        print(f'=== Sheet: {name} ===')
+        row_number = 0
+        for row in root.iter(NS + 'row'):
+            row_number = int(row.get('r', row_number + 1))
+            if row_number < first or row_number > last:
+                continue
+            values = []
+            for cell in row.findall(NS + 'c'):
+                ref, kind = cell.get('r'), cell.get('t')
+                value = cell.findtext(NS + 'v')
+                inline = cell.find(NS + 'is')
+                formula = cell.find(NS + 'f')
+                if kind == 's' and value:
+                    value = shared[int(value)]
+                elif kind == 'inlineStr' and inline is not None:
+                    value = ''.join(t.text or '' for t in inline.iter(NS + 't'))
+                if formula is not None:
+                    expression = '=' + formula.text if formula.text else '(linked formula)'
+                    cached = value if value not in (None, '') else '(no cached value)'
+                    values.append(f'{ref}={expression} -> {cached}')
+                elif value is not None:
+                    values.append(f'{ref}={value}')
+            if values:
+                print(' | '.join(values))
+    if not found:
+        raise ValueError(f'worksheet not found: {requested}' if requested else 'no worksheets')"""
       fb = await self.session.exec(
-          f"python3 -c {shlex.quote(fallback_script)} {shlex.quote(full_path)} {shlex.quote(sheet_json)}",
+          f"python3 -c {shlex.quote(fallback_script)} {args}",
           timeout_sec=30,
       )
       if fb.get("truncated"):
-        return "error: XLSX extraction (stdlib fallback) output was truncated by the output size limit."
+        return "error: XLSX extraction (stdlib fallback) was truncated. Try a smaller row range."
       if fb.get("exit_code") == 0 and fb.get("output", "").strip():
         return fb["output"] + "\n\n(note: extracted via stdlib fallback; openpyxl not available)"
-      return "error: neither openpyxl nor stdlib extraction worked. Cannot read XLSX."
+      return f"error: XLSX stdlib extraction failed: {fb.get('output', 'no worksheet data')}"
     return f"error: {output or 'xlsx parsing failed'}"
 
   async def view_image(self, path: str, page: int = 1, dpi: int = 150,
@@ -1998,6 +2072,18 @@ except Exception as e:
       Dict with image data, or a text error message.
     """
     full_path = self.path(path)
+    rendered_path = None
+
+    async def rendered_image(path, description):
+      data = await self.session.read_file(path)
+      if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "error: renderer did not produce a PNG image."
+      return {
+          "_image_b64": base64.b64encode(data).decode("ascii"),
+          "mime": "image/png",
+          "text": description,
+      }
+
     try:
       page = int(page)
       dpi = int(dpi)
@@ -2006,14 +2092,16 @@ except Exception as e:
       if max_height is not None:
         max_height = int(max_height)
       # Check file type
-      result = await self.session.exec(f"file {shlex.quote(full_path)}")
+      result = await self.session.exec(f"file -b -- {shlex.quote(full_path)}")
       file_info = result.get("output", "")
 
-      if ".pdf" in full_path.lower() or "PDF" in file_info:
+      if full_path.lower().endswith(".pdf") or "PDF" in file_info:
+        if page < 1 or dpi < 1:
+          return "error: PDF page and DPI must be positive integers."
+        rendered_path = f"/tmp/ple-render-{os.urandom(8).hex()}.png"
         # Render PDF page using PyMuPDF (fitz) in task container
         # Supports dpi, region crop, and max dimensions
         script = """import sys
-import base64
 import fitz
 
 doc = fitz.open(sys.argv[1])
@@ -2035,35 +2123,23 @@ if mw != 'null' or mh != 'null':
     mw_val = int(mw) if mw != 'null' else w
     mh_val = int(mh) if mh != 'null' else h
     img.thumbnail((mw_val, mh_val))
-    buf = io.BytesIO()
-    img.save(buf, 'PNG')
-    img_bytes = buf.getvalue()
+    img.save(sys.argv[7], 'PNG')
 else:
-    img_bytes = pix.tobytes('png')
-print(base64.b64encode(img_bytes).decode())"""
+    pix.save(sys.argv[7])"""
         region_arg = region or "null"
         mw_arg = str(max_width) if max_width is not None else "null"
         mh_arg = str(max_height) if max_height is not None else "null"
-        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} {dpi} {shlex.quote(region_arg)} {shlex.quote(mw_arg)} {shlex.quote(mh_arg)}"
+        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {page} {dpi} {shlex.quote(region_arg)} {shlex.quote(mw_arg)} {shlex.quote(mh_arg)} {shlex.quote(rendered_path)}"
         result = await self.session.exec(cmd, timeout_sec=60)
-        b64 = result.get("output", "").strip()
-        # Check truncation — base64 image data must not be transported through
-        # a capped stdout channel. If truncated, the image data is corrupted.
-        if result.get("truncated"):
-          return (f"error: Rendered image exceeds the output size limit and was truncated. "
-                  f"Cannot deliver image data. Try a smaller region, lower DPI, or max_width/max_height.")
-        if b64 and result.get("exit_code") == 0:
+        if result.get("exit_code") == 0:
           region_desc = f", region={region}" if region else ""
-          return {
-              "_image_b64": b64,
-              "mime": "image/png",
-              "text": f"Rendered PDF page {page} of {path} ({dpi} DPI{region_desc}). Image follows.",
-          }
+          return await rendered_image(
+              rendered_path, f"Rendered PDF page {page} of {path} ({dpi} DPI{region_desc}). Image follows.",
+          )
         output = result.get("output", "")
         if "ModuleNotFoundError" in output or "No module named" in output or "ImportError" in output:
           # Fallback: pdftoppm (poppler-utils) renders PDF pages to PNG
           quoted = shlex.quote(full_path)
-          tmp_out = f"/tmp/pdf_render_{page}_{os.urandom(4).hex()}"
           crop_args = ""
           if region:
             try:
@@ -2083,19 +2159,17 @@ print(base64.b64encode(img_bytes).decode())"""
           if max_height is not None:
             scale_args += f" -scale-to-y {max_height}"
           fb = await self.session.exec(
-              f"pdftoppm -f {page} -l {page} -r {dpi} -png -singlefile {crop_args}{scale_args} {quoted} {shlex.quote(tmp_out)} 2>/dev/null && base64 -w0 {shlex.quote(tmp_out + '.png')} && rm -f {shlex.quote(tmp_out + '.png')}",
+              f"pdftoppm -f {page} -l {page} -r {dpi} -png -singlefile {crop_args}{scale_args} {quoted} {shlex.quote(rendered_path[:-4])}",
               timeout_sec=60,
           )
-          if fb.get("truncated"):
-            return "error: Rendered image exceeds the output size limit and was truncated (pdftoppm fallback)."
-          if fb.get("exit_code") == 0 and fb.get("output", "").strip():
+          if fb.get("exit_code") == 0:
             region_desc = f", region={region}" if region else ""
-            return {
-                "_image_b64": fb["output"].strip(),
-                "mime": "image/png",
-                "text": f"Rendered PDF page {page} of {path} ({dpi} DPI{region_desc}, via pdftoppm). Image follows.",
-            }
-          return "error: neither PyMuPDF nor pdftoppm is available in the task container. Cannot render PDF pages."
+            return await rendered_image(
+                rendered_path, f"Rendered PDF page {page} of {path} ({dpi} DPI{region_desc}, via pdftoppm). Image follows.",
+            )
+          if fb.get("exit_code") == 127:
+            return "error: neither PyMuPDF nor pdftoppm is available in the task container. Cannot render PDF pages."
+          return f"error: pdftoppm could not render page {page}: {fb.get('output', '').strip()}"
         return f"Could not render PDF page {page}. Error: {output or 'Unknown'}"
 
       # For image files, check size and resize if needed to stay under
@@ -2112,19 +2186,15 @@ print(base64.b64encode(img_bytes).decode())"""
             "img.thumbnail((2048, 2048)); "
             "img.save(sys.argv[2], 'PNG')"
         )
-        tmp_resized = f"/tmp/resized_{os.urandom(4).hex()}.png"
+        rendered_path = f"/tmp/ple-render-{os.urandom(8).hex()}.png"
         resize_result = await self.session.exec(
-            f"python3 -c {shlex.quote(resize_script)} {shlex.quote(full_path)} {shlex.quote(tmp_resized)} 2>/dev/null && cat {shlex.quote(tmp_resized)} | base64 -w0 && rm -f {shlex.quote(tmp_resized)}",
+            f"python3 -c {shlex.quote(resize_script)} {shlex.quote(full_path)} {shlex.quote(rendered_path)}",
             timeout_sec=60,
         )
-        if resize_result.get("truncated"):
-          return "error: Resized image still exceeds output limit. Cannot deliver image."
-        if resize_result.get("exit_code") == 0 and resize_result.get("output", "").strip():
-          return {
-              "_image_b64": resize_result["output"].strip(),
-              "mime": "image/png",
-              "text": f"Image: {path} (resized from {file_size} bytes to fit limits). Image follows.",
-          }
+        if resize_result.get("exit_code") == 0:
+          return await rendered_image(
+              rendered_path, f"Image: {path} (resized from {file_size} bytes to fit limits). Image follows.",
+          )
         # PIL not available — fall through to direct read (may fail if >10MB)
       data = await self.session.read_file(full_path)
       # Detect image type from magic bytes
@@ -2145,8 +2215,14 @@ print(base64.b64encode(img_bytes).decode())"""
           "mime": mime,
           "text": f"Image: {path} ({mime}, {len(data)} bytes). Image follows.",
       }
+    except taskbridge.Cancelled:
+      raise
     except Exception as exc:
       return f"error viewing image: {type(exc).__name__}: {exc}"
+    finally:
+      if rendered_path:
+        with contextlib.suppress(taskbridge.TaskError, taskbridge.Cancelled):
+          await self.session.exec(f"rm -f -- {shlex.quote(rendered_path)}", timeout_sec=5)
 
   async def read_image_ocr(self, path: str, page: int = 1, lang: str = "eng",
                            dpi: int = 200, region: str | None = None) -> str:
@@ -2346,22 +2422,16 @@ img.crop(box).save(sys.argv[3])"""
     """Validates that a file matches its expected format.
 
     Returns None if valid, or an error message if invalid.
-    Uses `file` command and format-specific checks.
+    Uses format-specific checks and MIME detection for images.
     """
     if not expected_format:
       return None  # No format specified, skip validation
 
-    expected_format = expected_format.lower()
+    expected_format = expected_format.strip().lower().lstrip(".")
     quoted = shlex.quote(full_path)
-
-    # Use `file` command to detect actual format
-    result = await self.session.exec(f"file -b {quoted}", timeout_sec=10)
-    file_type = result.get("output", "").strip().lower()
 
     # Format-specific checks
     if expected_format in ("pdf",):
-      if "pdf" not in file_type:
-        return f"expected PDF but file is '{file_type}'"
       script = """import sys
 with open(sys.argv[1], 'rb') as handle:
     header = handle.read(1024)
@@ -2374,9 +2444,7 @@ if b'%PDF-' not in header:
       if check.get("exit_code") != 0:
         return f"PDF is corrupt or unreadable: {check.get('output', '')[:200]}"
 
-    elif expected_format in ("docx", "xlsx", "pptx"):
-      if "zip" not in file_type and "microsoft" not in file_type and "office" not in file_type:
-        return f"expected {expected_format.upper()} but file is '{file_type}'"
+    elif expected_format in ("docx", "xlsx", "pptx", "zip"):
       script = """import sys
 import zipfile
 
@@ -2385,6 +2453,7 @@ required = {
     'docx': ['[Content_Types].xml', 'word/document.xml'],
     'xlsx': ['[Content_Types].xml', 'xl/workbook.xml'],
     'pptx': ['[Content_Types].xml', 'ppt/presentation.xml'],
+    'zip': [],
 }[fmt]
 with zipfile.ZipFile(path) as archive:
     bad = archive.testzip()
@@ -2450,8 +2519,13 @@ with open(sys.argv[1], \"r\", errors=\"replace\") as f:
         return f"expected valid CSV but file does not have consistent structure: {csv_output[:200]}"
 
     elif expected_format in ("png", "jpg", "jpeg", "gif", "webp"):
-      if "image" not in file_type:
-        return f"expected image but file is '{file_type}'"
+      result = await self.session.exec(f"file --brief --mime-type -- {quoted}", timeout_sec=10)
+      if result.get("exit_code") != 0 or result.get("timed_out") or result.get("truncated"):
+        return f"could not determine image format: {result.get('output', '')[:200]}"
+      mime = result.get("output", "").strip().lower()
+      expected_mime = "image/jpeg" if expected_format == "jpg" else f"image/{expected_format}"
+      if mime != expected_mime:
+        return f"expected {expected_mime} but file is '{mime}'"
 
     return None
 
@@ -2596,7 +2670,6 @@ async def solve(session: taskbridge.Session) -> str:
   Fixed time shares are used until benchmark calibration is available.
   """
   total = session.time_left()
-  instruction = session.instruction
   plan_share = PLAN_SHARE
   check_share = CHECK_SHARE
 
@@ -2652,19 +2725,31 @@ async def solve(session: taskbridge.Session) -> str:
       verifier_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
 
   planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True, role="planner")
-  await planner.setup(mcp_section)
-  plan = await planner.run(until(1 - plan_share))
+  plan_floor = until(1 - plan_share)
+  remaining = session.time_left()
+  plan_window = None if remaining is None else max(0, remaining - plan_floor)
+  # Include the planner's final response in its allocation.
+  plan_wrap = 0 if total is None else min(WRAP_UP_SEC, total * plan_share / 5)
+  plan = ""
+  try:
+    async with asyncio.timeout(plan_window):
+      await planner.setup(mcp_section)
+      plan = await planner.run(plan_floor + plan_wrap)
+  except TimeoutError:
+    await session.log("stage=plan timeout; continuing to worker")
+  except openai.APIError as exc:
+    await session.log(f"stage=plan error={type(exc).__name__}; continuing to worker")
   await session.log(f"stage=plan complete chars={len(plan)}")
 
   # Phase 2: Worker (all tools)
   worker = RoleAgent(session, shared, worker_tools, WORKER, role="worker")
-  await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}")
+  await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}" if plan else "")
   summary = await worker.run(until(check_share), final=True)
   await session.log(f"stage=worker complete chars={len(summary)}")
 
   # Phase 3: Verifier + fix rounds
   verification_status = "NOT_VERIFIED"  # Track verification state
-  for _ in range(MAX_FIX_ROUNDS):
+  for round_index in range(MAX_FIX_ROUNDS + 1):
     if not time_for(until(check_share / 2)):
       break
     deliverable_paths = [
@@ -2675,32 +2760,55 @@ async def solve(session: taskbridge.Session) -> str:
       await session.log(f"verifier integrity warning: {snap_err}")
     verifier = RoleAgent(session, shared, verifier_tools, VERIFIER, read_only=True, role="verifier")
     checklist_summary = shared.get_deliverables_summary()
-    review = f"## Task\n{session.instruction}\n\n## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
+    review = f"## Plan\n{plan}\n\n## Deliverables Checklist\n{checklist_summary}\n\n## The engineer's summary\n{summary}"
     await verifier.setup(mcp_section, extra_user="\n\n" + review)
-    verdict = await verifier.run(until(check_share / 2))
+    left = session.time_left()
+    review_window = None if left is None else max(0, left - until(check_share / 2))
+    review_wrap = 0 if review_window is None else min(WRAP_UP_SEC, review_window / 5)
+    try:
+      async with asyncio.timeout(review_window):
+        verdict = await verifier.run(until(check_share / 2) + review_wrap)
+    except TimeoutError:
+      verification_status = "NOT_VERIFIED_TIMEOUT"
+      break
+    except openai.APIError as exc:
+      await session.log(f"stage=verifier error={type(exc).__name__}")
+      verification_status = "NOT_VERIFIED_MODEL_ERROR"
+      break
     await session.log(f"stage=verifier complete chars={len(verdict)}")
     checksum_issue = await shared.verify_checksums_unchanged(checksums_before or {})
     if checksum_issue:
       await session.log(f"verifier integrity warning: {checksum_issue}")
+    missing_paths = [path for path, digest in (checksums_before or {}).items()
+                     if digest == "missing"]
     normalized = verdict.strip("*_. \r\n\t").upper()
-    is_pass = normalized == "PASS" and not snap_err and not checksum_issue
+    is_pass = normalized == "PASS" and not snap_err and not checksum_issue and not missing_paths
     if is_pass:
       verification_status = "VERIFIED"
+      break
+    verification_status = "GAPS_FOUND"
+    if round_index == MAX_FIX_ROUNDS:
       break
     if not time_for(WRAP_UP_SEC):
       verification_status = "NOT_VERIFIED_TIMEOUT"
       break
-    verification_status = "GAPS_FOUND"
-    gap_text = verdict if verdict.strip() else "(verifier returned no verdict - please double-check all deliverables)"
+    gaps = []
+    if normalized != "PASS":
+      gaps.append(verdict if verdict.strip() else
+                  "(verifier returned no verdict - please double-check all deliverables)")
+    if missing_paths:
+      gaps.append("Registered deliverables missing at review: " + ", ".join(missing_paths))
     if snap_err or checksum_issue:
-      gap_text += "\nIntegrity warning: deliverable snapshot/check failed; please re-check the deliverables."
+      gaps.append("Integrity warning: deliverable snapshot/check failed; please re-check the deliverables.")
+    gap_text = "\n".join(gaps)
     worker.messages.append({
         "role": "user",
         "content": f"A reviewer checked your files and found these gaps:\n{gap_text}\n\nFix them, then reply with your updated summary.",
     })
     summary = await worker.run(WRAP_UP_SEC, final=True) or summary
+    verification_status = "NOT_VERIFIED_AFTER_FIX"
 
-  final = summary or session.final_message or "Task completed."
+  final = summary or session.final_message or "The harness did not produce a final answer."
   await session.log(f"verification_status={verification_status}")
   return final
 
