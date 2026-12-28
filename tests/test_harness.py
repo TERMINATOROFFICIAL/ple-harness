@@ -850,6 +850,55 @@ def test_read_xlsx_fallback_to_stdlib():
   assert "stdlib fallback" in result
 
 
+def test_read_xlsx_fallback_follows_workbook_relationships():
+  import shlex
+  import subprocess
+  import zipfile
+
+  ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  with tempfile.TemporaryDirectory() as temp:
+    path = Path(temp) / "calculations.xlsx"
+    with zipfile.ZipFile(path, "w") as archive:
+      archive.writestr("xl/workbook.xml", f"""
+        <workbook xmlns="{ns}" xmlns:r="{rel}"><sheets>
+          <sheet name="Summary" sheetId="2" r:id="rId2"/>
+          <sheet name="Inputs" sheetId="1" r:id="rId1"/>
+        </sheets></workbook>""")
+      archive.writestr("xl/_rels/workbook.xml.rels", f"""
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>
+          <Relationship Id="rId2" Type="{rel}/worksheet" Target="/xl/worksheets/sheet2.xml"/>
+        </Relationships>""")
+      archive.writestr("xl/worksheets/sheet1.xml", f"""
+        <worksheet xmlns="{ns}"><sheetData><row r="1">
+          <c r="A1"><v>999</v></c>
+        </row></sheetData></worksheet>""")
+      archive.writestr("xl/worksheets/sheet2.xml", f"""
+        <worksheet xmlns="{ns}"><sheetData><row r="1">
+          <c r="A1"><f>2*3</f><v>6</v></c>
+          <c r="B1"><f>A1+1</f><v/></c>
+        </row></sheetData></worksheet>""")
+    session = MockSession()
+
+    async def execute_extractor(command, timeout_sec=120):
+      args = shlex.split(command)
+      if "from openpyxl" in args[2]:
+        return {"exit_code": 1, "output": "ModuleNotFoundError: openpyxl"}
+      completed = subprocess.run(
+          [sys.executable, *args[1:]], capture_output=True, text=True, check=False,
+      )
+      return {"exit_code": completed.returncode, "output": completed.stdout + completed.stderr}
+
+    session.exec = execute_extractor
+    shared = serve.SharedState(session)
+    result = run(shared.read_xlsx(str(path), "Summary"))
+    assert "A1==2*3 -> 6" in result
+    assert "B1==A1+1 -> (no cached value)" in result
+    assert "999" not in result
+    assert "worksheet not found: Missing" in run(shared.read_xlsx(str(path), "Missing"))
+
+
 def test_view_image_pdf_fallback_to_pdftoppm():
   """view_image should fall back to pdftoppm when PyMuPDF is not installed."""
   session = FallbackMockSession()

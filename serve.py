@@ -1904,7 +1904,7 @@ except Exception as e:
   async def read_xlsx(self, path: str, sheet: str | None = None) -> str:
     """Extracts data from an Excel spreadsheet using python3 in the task container.
 
-    Shows both formulas and computed values. Uses sys.argv for safe path passing.
+    Shows formulas and saved calculation results. Uses sys.argv for safe path passing.
     Falls back to stdlib zipfile + XML parsing if openpyxl is not installed.
     """
     full_path = self.path(path)
@@ -1944,46 +1944,64 @@ except Exception as e:
     output = result.get("output", "")
     if "ModuleNotFoundError" in output or "ImportError" in output or "No module named" in output:
       # Fallback: stdlib-only XLSX extraction (zipfile + xml.etree)
-      fallback_script = (
-          "import sys, zipfile, re, json; "
-          "import xml.etree.ElementTree as ET; "
-          "NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'; "
-          "z = zipfile.ZipFile(sys.argv[1]); "
-          "# Shared strings\n"
-          "shared = [];\n"
-          "if 'xl/sharedStrings.xml' in z.namelist():\n"
-          "    root = ET.fromstring(z.read('xl/sharedStrings.xml'));\n"
-          "    for si in root.findall(NS+'si'):\n"
-          "        shared.append(''.join(t.text or '' for t in si.iter(NS+'t')));\n"
-          "# Workbook sheets\n"
-          "wb = ET.fromstring(z.read('xl/workbook.xml'));\n"
-          "sheets = [(s.get('name'), s.get('sheetId')) for s in wb.iter(NS+'sheet')];\n"
-          "requested = json.loads(sys.argv[2]);\n"
-          "for idx, (name, sid) in enumerate(sheets, 1):\n"
-          "    if requested and name != requested: continue\n"
-          "    print(f'=== Sheet: {name} ===');\n"
-          "    sheet_file = f'xl/worksheets/sheet{idx}.xml';\n"
-          "    if sheet_file not in z.namelist(): continue\n"
-          "    sroot = ET.fromstring(z.read(sheet_file));\n"
-          "    for row in sroot.iter(NS+'row'):\n"
-          "        vals = [];\n"
-          "        for c in row.findall(NS+'c'):\n"
-          "            ref = c.get('r'); t = c.get('t');\n"
-          "            v = c.find(NS+'v'); f = c.find(NS+'f');\n"
-          "            is_el = c.find(NS+'is');\n"
-          "            val = None;\n"
-          "            if t == 's' and v is not None:\n"
-          "                val = shared[int(v.text)];\n"
-          "            elif t == 'inlineStr' and is_el is not None:\n"
-          "                val = ''.join(x.text or '' for x in is_el.iter(NS+'t'));\n"
-          "            elif v is not None:\n"
-          "                val = v.text;\n"
-          "            if f is not None:\n"
-          "                vals.append(f'{ref}={f.text} -> {val}');\n"
-          "            elif val is not None:\n"
-          "                vals.append(f'{ref}={val}');\n"
-          "        if vals: print(' | '.join(vals));"
-      )
+      fallback_script = """import json
+import posixpath
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+
+NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+REL_ID = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+requested = json.loads(sys.argv[2])
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    shared = []
+    if 'xl/sharedStrings.xml' in archive.namelist():
+        strings = ET.fromstring(archive.read('xl/sharedStrings.xml'))
+        shared = [
+            ''.join(t.text or '' for t in item.iter(NS + 't'))
+            for item in strings.findall(NS + 'si')
+        ]
+
+    workbook = ET.fromstring(archive.read('xl/workbook.xml'))
+    relationships = ET.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+    worksheets = {
+        rel.get('Id'): rel.get('Target')
+        for rel in relationships
+        if rel.get('Type', '').endswith('/worksheet')
+        and rel.get('TargetMode') != 'External'
+    }
+    found = False
+    for sheet in workbook.iter(NS + 'sheet'):
+        name = sheet.get('name')
+        target = worksheets.get(sheet.get(REL_ID))
+        if not target or (requested and requested != name):
+            continue
+        found = True
+        part = posixpath.normpath(posixpath.join('xl', target)).lstrip('/')
+        root = ET.fromstring(archive.read(part))
+        print(f'=== Sheet: {name} ===')
+        for row in root.iter(NS + 'row'):
+            values = []
+            for cell in row.findall(NS + 'c'):
+                ref, kind = cell.get('r'), cell.get('t')
+                value = cell.findtext(NS + 'v')
+                inline = cell.find(NS + 'is')
+                formula = cell.find(NS + 'f')
+                if kind == 's' and value:
+                    value = shared[int(value)]
+                elif kind == 'inlineStr' and inline is not None:
+                    value = ''.join(t.text or '' for t in inline.iter(NS + 't'))
+                if formula is not None:
+                    expression = '=' + formula.text if formula.text else '(linked formula)'
+                    cached = value if value not in (None, '') else '(no cached value)'
+                    values.append(f'{ref}={expression} -> {cached}')
+                elif value is not None:
+                    values.append(f'{ref}={value}')
+            if values:
+                print(' | '.join(values))
+    if not found:
+        raise ValueError(f'worksheet not found: {requested}' if requested else 'no worksheets')"""
       fb = await self.session.exec(
           f"python3 -c {shlex.quote(fallback_script)} {shlex.quote(full_path)} {shlex.quote(sheet_json)}",
           timeout_sec=30,
@@ -1992,7 +2010,7 @@ except Exception as e:
         return "error: XLSX extraction (stdlib fallback) output was truncated by the output size limit."
       if fb.get("exit_code") == 0 and fb.get("output", "").strip():
         return fb["output"] + "\n\n(note: extracted via stdlib fallback; openpyxl not available)"
-      return "error: neither openpyxl nor stdlib extraction worked. Cannot read XLSX."
+      return f"error: XLSX stdlib extraction failed: {fb.get('output', 'no worksheet data')}"
     return f"error: {output or 'xlsx parsing failed'}"
 
   async def view_image(self, path: str, page: int = 1, dpi: int = 150,

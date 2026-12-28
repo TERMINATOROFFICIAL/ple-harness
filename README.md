@@ -39,7 +39,7 @@ Three-role plan-verify loop:
 |------|-------------|
 | `read_pdf` | Extract text from PDF (via pypdf in task container) |
 | `read_docx` | Extract paragraphs/tables from Word docs |
-| `read_xlsx` | Extract formulas + computed values from Excel |
+| `read_xlsx` | Extract formulas and saved calculation results from Excel |
 | `view_image` | Load images/PDF pages with DPI, crop, and size controls |
 | `read_image_ocr` | OCR scanned images/PDFs with bounded regions and truncation detection |
 
@@ -195,6 +195,7 @@ docker run --rm --network none \
 | Official task container | Built and started the `data-center-site-model` task container from the pinned pilot download. Its six project input files were visible under `/app/files` with the expected `/filesystem` alias. This check exercised task setup before any model call or grading. |
 | File format validation | 123 tests passed. PDF, Office, and ZIP checks use Python's standard library without requiring `file`. Corrupt ZIP submissions and mismatched image formats are reported to the agent. |
 | Context-window recovery | 125 tests passed. When the provider reports a smaller context window, the harness can retry with a reduced completion budget. If the reported prompt itself is too large, the harness compacts history. Tool schemas and prior tool calls contribute to the local estimate. |
+| Spreadsheet fallback | 126 tests passed. A reordered workbook fixture verifies that the standard-library reader follows worksheet relationships, distinguishes an absent cached result, and reports an unknown sheet. |
 
 ## Run the official benchmark
 
