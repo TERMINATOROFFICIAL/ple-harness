@@ -8,6 +8,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -816,7 +817,8 @@ class FallbackMockSession(MockSession):
     if "zipfile" in command and "sharedStrings" in command:
       return {"exit_code": 0, "output": "Fallback XLSX content", "timed_out": False}
     if "pdftoppm" in command:
-      return {"exit_code": 0, "output": base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20).decode(), "timed_out": False}
+      self.set_file(shlex.split(command)[-1] + ".png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 20)
+      return {"exit_code": 0, "output": "", "timed_out": False}
     return await super().exec(command, timeout_sec)
 
 
@@ -912,6 +914,8 @@ def test_read_xlsx_fallback_follows_workbook_relationships():
         <worksheet xmlns="{ns}"><sheetData><row r="1">
           <c r="A1"><f>2*3</f><v>6</v></c>
           <c r="B1"><f>A1+1</f><v/></c>
+        </row><row r="7">
+          <c r="A7"><v>421</v></c>
         </row></sheetData></worksheet>""")
     session = MockSession()
 
@@ -931,6 +935,18 @@ def test_read_xlsx_fallback_follows_workbook_relationships():
     assert "B1==A1+1 -> (no cached value)" in result
     assert "999" not in result
     assert "worksheet not found: Missing" in run(shared.read_xlsx(str(path), "Missing"))
+    limited = run(shared.read_xlsx(str(path), "Summary", rows=[6, 7]))
+    assert "A7=421" in limited
+    assert "A1=" not in limited
+
+
+def test_read_xlsx_rejects_invalid_row_ranges_before_exec():
+  session = MockSession()
+  session.exec = AsyncMock()
+  shared = serve.SharedState(session)
+  for rows in ([0, 10], [4, 3], [True, 10], [1], [1, 1_048_577]):
+    assert "rows must be" in run(shared.read_xlsx("table.xlsx", rows=rows))
+  session.exec.assert_not_awaited()
 
 
 def test_view_image_pdf_fallback_to_pdftoppm():
@@ -1755,13 +1771,17 @@ def test_view_image_pdf_region_argument_is_not_json_quoted():
   session.set_file("drawing.pdf", b"%PDF-1.4 fake")
   shared = serve.SharedState(session)
   captured = {}
+  png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 120_000
 
   async def mock_exec(command, timeout_sec=120):
     if command.startswith("file "):
       return {"exit_code": 0, "output": "PDF document", "timed_out": False, "truncated": False}
     if "fitz" in command:
       captured["command"] = command
-      return {"exit_code": 0, "output": "aGVsbG8=", "timed_out": False, "truncated": False}
+      session.set_file(shlex.split(command)[-1], png)
+      return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
+    if command.startswith("rm -f -- "):
+      captured["cleanup"] = shlex.split(command)[-1]
     return await original_exec(command, timeout_sec)
 
   original_exec = session.exec
@@ -1778,6 +1798,8 @@ def test_view_image_pdf_region_argument_is_not_json_quoted():
   assert parts[6] == "100,200,300,400"
   assert parts[7] == "800"
   assert parts[8] == "600"
+  assert base64.b64decode(result["_image_b64"]) == png
+  assert captured["cleanup"] == parts[9]
 
 
 def test_view_image_pdftoppm_fallback_honors_region_and_dimensions():
@@ -1793,7 +1815,8 @@ def test_view_image_pdftoppm_fallback_honors_region_and_dimensions():
       return {"exit_code": 1, "output": "ModuleNotFoundError: No module named 'fitz'", "timed_out": False, "truncated": False}
     if "pdftoppm" in command:
       captured["command"] = command
-      return {"exit_code": 0, "output": "aGVsbG8=", "timed_out": False, "truncated": False}
+      session.set_file(shlex.split(command)[-1] + ".png", b"\x89PNG\r\n\x1a\n")
+      return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
     return await original_exec(command, timeout_sec)
 
   original_exec = session.exec

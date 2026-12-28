@@ -39,7 +39,7 @@ Three-role plan-verify loop:
 |------|-------------|
 | `read_pdf` | Extract text from PDF (via pypdf in task container) |
 | `read_docx` | Extract paragraphs/tables from Word docs |
-| `read_xlsx` | Extract formulas and saved calculation results from Excel |
+| `read_xlsx` | Extract formulas and saved calculation results by sheet or inclusive row range |
 | `view_image` | Load images/PDF pages with DPI, crop, and size controls |
 | `read_image_ocr` | OCR scanned images/PDFs with bounded regions and truncation detection |
 
@@ -199,6 +199,28 @@ docker run --rm --network none \
 | Snapshot error recovery | 127 tests passed. An evaluator error during an integrity snapshot now becomes a warning, allowing the verifier and repair flow to continue. The verifier receives the original task instruction once. |
 | Reliability build | The official kit validated the manifest and built the Docker image for `ffe4a09`. The checked-in WebSocket smoke test passed against that image with a stub model. |
 | Offline PDF extraction | 129 tests passed. Page selections are validated before extraction, and the Poppler fallback reports a failed page instead of silently returning a partial result. Empty text and missing local tools have separate messages. |
+| Offline workbook and drawing inspection | 130 tests passed. Both Excel readers returned only rows 1–2 across 11 tabs of an official pilot workbook. The standard-library reader passed with Docker networking disabled. PyMuPDF and Poppler each rendered more than 250,000 PNG bytes from a pilot PDF, transferred the image outside the 100,000-byte text cap, and removed the temporary image. |
+
+## Working in an offline task container
+
+The task container provides the project files and, where the task declares
+them, local MCP apps. The model connection runs through the evaluator's
+separate model gateway. Task work uses installed tools, the Python standard
+library, and supplied inputs.
+
+- Inventory the drawings, schedules, templates, and local checks first.
+  Cross-reference revisions and keep source paths and units with each fact.
+- Read text PDFs by page. Render drawings for visual inspection or use local
+  OCR when a page has no text layer. Rendering needs PyMuPDF or Poppler, and
+  OCR needs Tesseract. Use a smaller crop if a render exceeds the binary
+  file limit.
+- Use `read_xlsx` with a sheet name and `rows: [first, last]` for large
+  workbooks. Row numbers start at 1 and both bounds are included. The
+  standard-library reader works without openpyxl. Saved calculation values
+  can be missing or stale, so recompute key results.
+- Write the requested deliverables to the task paths and reopen them before
+  finishing. Archive, image, and CAD checks cover file structure. Engineering
+  correctness still requires task-specific calculations and verification.
 
 ## Run the official benchmark
 
