@@ -176,6 +176,7 @@ python tests/test_harness.py
 | Verifier recovery and post-repair checks | 119 tests passed. An interrupted verifier stream cannot reuse the worker's answer as its verdict. A provider failure preserves the worker's answer, and the final repair can receive a fresh check. |
 | Official kit validation | Kit revision `40357c9` validated the manifest and built the 115 MiB bundle and Docker serve image for `3cf98cb`. A scratch copy of the kit mounted the Cloud CA for downloads and moved the cache into a writable directory. |
 | Docker protocol smoke test | The serve image accepted a WebSocket task, handled a streamed model tool call, wrote the expected bytes through the evaluator protocol, and sent a verified final response. The model and evaluator were local stubs. The official `kit check` stops at the model stage until `MODEL_PROXY_URL` and `MODEL_PROXY_KEY` are configured. Dev-set grading also requires gated dataset access. |
+| Model stream cleanup | 120 tests passed. A cancellation regression test confirms that a stalled model stream closes when its task is cancelled, releasing the HTTP response before the next role runs. |
 
 ## Run the official benchmark
 

@@ -560,20 +560,18 @@ class RoleAgent:
           reasoning_effort=EFFORT,
           max_completion_tokens=MAX_OUTPUT_TOKENS,
       )
-      async for chunk in stream:
-        reply.usage = chunk.usage or reply.usage
-        if not chunk.choices:
-          continue
-        delta = chunk.choices[0].delta
-        reply.finish = chunk.choices[0].finish_reason or reply.finish
-        reply.text += delta.content or ""
-        for part in delta.tool_calls or []:
-          reply.add_call(part)
+      async with stream:
+        async for chunk in stream:
+          reply.usage = chunk.usage or reply.usage
+          if not chunk.choices:
+            continue
+          delta = chunk.choices[0].delta
+          reply.finish = chunk.choices[0].finish_reason or reply.finish
+          reply.text += delta.content or ""
+          for part in delta.tool_calls or []:
+            reply.add_call(part)
 
-    try:
-      await asyncio.wait_for(read(), None if left is None else left - reserve)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-      raise
+    await asyncio.wait_for(read(), None if left is None else left - reserve)
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await self.session.usage(

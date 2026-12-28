@@ -367,6 +367,36 @@ def test_incomplete_verifier_stream_does_not_reuse_worker_answer():
     assert run(agent.run(until=0)) == ""
 
 
+def test_cancelling_model_read_closes_stream():
+  async def check():
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    class BlockingStream(MockStream):
+      async def __anext__(self):
+        started.set()
+        await asyncio.Future()
+
+      async def __aexit__(self, *args):
+        closed.set()
+
+    session = MockSession()
+    agent = serve.RoleAgent(session, serve.SharedState(session), [], "test")
+    with patch.object(serve.client.chat.completions, "create",
+                      new=AsyncMock(return_value=BlockingStream([]))):
+      async with asyncio.timeout(1):
+        task = asyncio.create_task(agent.stream_completion([]))
+        try:
+          await started.wait()
+        finally:
+          task.cancel()
+          await asyncio.gather(task, return_exceptions=True)
+      assert task.cancelled()
+      assert closed.is_set()
+
+  run(check())
+
+
 def test_planner_timeout_still_runs_worker():
   session = MockSession()
   session._time_left = 1
