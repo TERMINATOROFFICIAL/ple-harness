@@ -162,10 +162,10 @@ Verification status is logged and is not appended to the graded final answer.
 
 ## Testing
 
+Run the local suite with Python 3.12 and the pinned harness dependencies:
+
 ```bash
-python -m pytest tests/ -v
-# Or:
-python tests/test_harness.py
+uv run --no-project --python 3.12 --with-requirements requirements.txt --with pytest python -m pytest -q
 ```
 
 To smoke-test a Docker serve image built by `kit build`, run this from the
@@ -195,8 +195,9 @@ docker run --rm --network none \
 | Official task container | Built and started the `data-center-site-model` task container from the pinned pilot download. Its six project input files were visible under `/app/files` with the expected `/filesystem` alias. This check exercised task setup before any model call or grading. |
 | File format validation | 123 tests passed. PDF, Office, and ZIP checks use Python's standard library without requiring `file`. Corrupt ZIP submissions and mismatched image formats are reported to the agent. |
 | Context-window recovery | 125 tests passed. When the provider reports a smaller context window, the harness can retry with a reduced completion budget. If the reported prompt itself is too large, the harness compacts history. Tool schemas and prior tool calls contribute to the local estimate. |
-| Spreadsheet fallback | 126 tests passed. A reordered workbook fixture verifies that the standard-library reader follows worksheet relationships, distinguishes an absent cached result, and reports an unknown sheet. |
+| Spreadsheet fallback | 126 tests passed. A reordered workbook fixture verifies that the standard-library reader follows worksheet relationships, distinguishes an absent cached result, and reports an unknown sheet. The fallback also returned all 21 expected worksheet names from three official pilot templates with `openpyxl` disabled. |
 | Snapshot error recovery | 127 tests passed. An evaluator error during an integrity snapshot now becomes a warning, allowing the verifier and repair flow to continue. The verifier receives the original task instruction once. |
+| Reliability build | The official kit validated the manifest and built the Docker image for `ffe4a09`. The checked-in WebSocket smoke test passed against that image with a stub model. |
 
 ## Run the official benchmark
 
