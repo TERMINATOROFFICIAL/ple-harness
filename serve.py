@@ -2344,22 +2344,16 @@ img.crop(box).save(sys.argv[3])"""
     """Validates that a file matches its expected format.
 
     Returns None if valid, or an error message if invalid.
-    Uses `file` command and format-specific checks.
+    Uses format-specific checks and MIME detection for images.
     """
     if not expected_format:
       return None  # No format specified, skip validation
 
-    expected_format = expected_format.lower()
+    expected_format = expected_format.strip().lower().lstrip(".")
     quoted = shlex.quote(full_path)
-
-    # Use `file` command to detect actual format
-    result = await self.session.exec(f"file -b {quoted}", timeout_sec=10)
-    file_type = result.get("output", "").strip().lower()
 
     # Format-specific checks
     if expected_format in ("pdf",):
-      if "pdf" not in file_type:
-        return f"expected PDF but file is '{file_type}'"
       script = """import sys
 with open(sys.argv[1], 'rb') as handle:
     header = handle.read(1024)
@@ -2372,9 +2366,7 @@ if b'%PDF-' not in header:
       if check.get("exit_code") != 0:
         return f"PDF is corrupt or unreadable: {check.get('output', '')[:200]}"
 
-    elif expected_format in ("docx", "xlsx", "pptx"):
-      if "zip" not in file_type and "microsoft" not in file_type and "office" not in file_type:
-        return f"expected {expected_format.upper()} but file is '{file_type}'"
+    elif expected_format in ("docx", "xlsx", "pptx", "zip"):
       script = """import sys
 import zipfile
 
@@ -2383,6 +2375,7 @@ required = {
     'docx': ['[Content_Types].xml', 'word/document.xml'],
     'xlsx': ['[Content_Types].xml', 'xl/workbook.xml'],
     'pptx': ['[Content_Types].xml', 'ppt/presentation.xml'],
+    'zip': [],
 }[fmt]
 with zipfile.ZipFile(path) as archive:
     bad = archive.testzip()
@@ -2448,8 +2441,13 @@ with open(sys.argv[1], \"r\", errors=\"replace\") as f:
         return f"expected valid CSV but file does not have consistent structure: {csv_output[:200]}"
 
     elif expected_format in ("png", "jpg", "jpeg", "gif", "webp"):
-      if "image" not in file_type:
-        return f"expected image but file is '{file_type}'"
+      result = await self.session.exec(f"file --brief --mime-type -- {quoted}", timeout_sec=10)
+      if result.get("exit_code") != 0 or result.get("timed_out") or result.get("truncated"):
+        return f"could not determine image format: {result.get('output', '')[:200]}"
+      mime = result.get("output", "").strip().lower()
+      expected_mime = "image/jpeg" if expected_format == "jpg" else f"image/{expected_format}"
+      if mime != expected_mime:
+        return f"expected {expected_mime} but file is '{mime}'"
 
     return None
 

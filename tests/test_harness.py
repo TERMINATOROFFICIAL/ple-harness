@@ -2000,7 +2000,7 @@ def test_pdf_format_validation_uses_stdlib_header_check():
 
   async def mock_exec(command, timeout_sec=120):
     if "file -b" in command:
-      return {"exit_code": 0, "output": "PDF document", "timed_out": False, "truncated": False}
+      raise AssertionError("PDF validation should not require file(1)")
     if "python3" in command and "header" in command:
       captured["command"] = command
       return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
@@ -2033,7 +2033,7 @@ def test_docx_format_validation_runs_without_python_docx():
 
   async def mock_exec(command, timeout_sec=120):
     if "file -b" in command:
-      return {"exit_code": 0, "output": "Microsoft Word 2007+", "timed_out": False, "truncated": False}
+      raise AssertionError("DOCX validation should not require file(1)")
     if "python3" in command and "zipfile" in command:
       captured["command"] = command
       return {"exit_code": 0, "output": "", "timed_out": False, "truncated": False}
@@ -2059,6 +2059,40 @@ def test_docx_format_validation_runs_without_python_docx():
   finally:
     os.unlink(path)
   assert completed.returncode == 0, completed.stderr
+
+
+def test_deliverable_validation_rejects_truncated_zip():
+  import shlex
+  import subprocess
+  import zipfile
+
+  with tempfile.TemporaryDirectory() as temp:
+    path = Path(temp) / "submission.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+      archive.writestr("report.txt", "engineering report")
+    session = MockSession()
+
+    async def execute_validator(command, timeout_sec=120):
+      args = shlex.split(command)
+      assert args[:2] == ["python3", "-c"]
+      completed = subprocess.run(
+          [sys.executable, *args[1:]], capture_output=True, text=True, check=False,
+      )
+      return {"exit_code": completed.returncode, "output": completed.stderr}
+
+    session.exec = execute_validator
+    shared = serve.SharedState(session)
+    assert run(shared._validate_file_format(str(path), ".ZIP")) is None
+    path.write_bytes(path.read_bytes()[:-12])
+    assert "ZIP is corrupt" in run(shared._validate_file_format(str(path), "zip"))
+
+
+def test_deliverable_validation_requires_expected_image_type():
+  session = MockSession()
+  session.exec = AsyncMock(return_value={"exit_code": 0, "output": "image/jpeg\n"})
+  shared = serve.SharedState(session)
+  assert run(shared._validate_file_format("/app/photo.jpg", "jpg")) is None
+  assert "expected image/png" in run(shared._validate_file_format("/app/photo.png", "png"))
 
 
 # === Run all tests ===

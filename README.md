@@ -46,7 +46,7 @@ Three-role plan-verify loop:
 ### Validation
 | Tool | Description |
 |------|-------------|
-| `check_deliverables` | Verify files exist, non-empty, and match expected format |
+| `check_deliverables` | Check file existence, size, supported format signatures, and archive integrity |
 | `validate_cad` | DXF/IFC file-integrity and geometry checks; not engineering compliance |
 | `verify_calc` | Safe AST-based expression evaluation (no arbitrary code execution) |
 
@@ -125,7 +125,8 @@ The planner can register expected deliverables:
 The verifier checks ALL registered deliverables, not just those the
 model mentions. Validation includes:
 - File existence and non-emptiness
-- Format integrity (PDF opens, Office files are valid ZIP, etc.)
+- Format checks, including PDF headers, Office package structure, ZIP
+  integrity, and the expected image MIME type
 
 Content correctness is assessed by the verifier model, not by
 keyword matching.
@@ -192,6 +193,7 @@ docker run --rm --network none \
 | Repeatable container test | Checked in the Docker smoke test and reran it successfully against the image built from `e8ad9df`. The official kit also revalidated the manifest. |
 | Official evaluation preflight | Harbor 0.20.0 and Docker passed the kit preflight. The kit downloaded and validated four pilot task folders at dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. The full snapshot download was interrupted by an HTTP 503. The official live check still stops at missing model proxy settings. |
 | Official task container | Built and started the `data-center-site-model` task container from the pinned pilot download. Its six project input files were visible under `/app/files` with the expected `/filesystem` alias. This check exercised task setup before any model call or grading. |
+| File format validation | 123 tests passed. PDF, Office, and ZIP checks use Python's standard library without requiring `file`. Corrupt ZIP submissions and mismatched image formats are reported to the agent. |
 
 ## Run the official benchmark
 
