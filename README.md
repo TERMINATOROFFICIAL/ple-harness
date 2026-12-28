@@ -198,6 +198,7 @@ docker run --rm --network none \
 | Spreadsheet fallback | 126 tests passed. A reordered workbook fixture verifies that the standard-library reader follows worksheet relationships, distinguishes an absent cached result, and reports an unknown sheet. The fallback also returned all 21 expected worksheet names from three official pilot templates with `openpyxl` disabled. |
 | Snapshot error recovery | 127 tests passed. An evaluator error during an integrity snapshot now becomes a warning, allowing the verifier and repair flow to continue. The verifier receives the original task instruction once. |
 | Reliability build | The official kit validated the manifest and built the Docker image for `ffe4a09`. The checked-in WebSocket smoke test passed against that image with a stub model. |
+| Offline PDF extraction | 129 tests passed. Page selections are validated before extraction, and the Poppler fallback reports a failed page instead of silently returning a partial result. Empty text and missing local tools have separate messages. |
 
 ## Run the official benchmark
 

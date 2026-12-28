@@ -830,6 +830,40 @@ def test_read_pdf_fallback_to_pdftotext():
   assert "pdftotext fallback" in result
 
 
+def test_read_pdf_rejects_invalid_page_numbers_before_exec():
+  session = MockSession()
+  session.exec = AsyncMock()
+  shared = serve.SharedState(session)
+  for pages in ([0], [-1], [True], ["1"]):
+    assert "positive 1-based integers" in run(shared.read_pdf("drawing.pdf", pages))
+  session.exec.assert_not_awaited()
+
+
+def test_pdf_fallback_preserves_page_extraction_failure():
+  import subprocess
+
+  session = MockSession()
+
+  async def execute(command, timeout_sec=120):
+    if "from pypdf import" in command:
+      return {"exit_code": 1, "output": "ModuleNotFoundError: pypdf"}
+    stub = (
+        'pdftotext() { if [ "$2" = 9 ]; then echo "page out of range" >&2; '
+        'return 99; fi; echo "successful page"; }\n'
+    )
+    completed = subprocess.run(
+        ["bash", "-c", stub + command], capture_output=True, text=True, check=False,
+    )
+    return {"exit_code": completed.returncode, "output": completed.stdout + completed.stderr}
+
+  session.exec = execute
+  shared = serve.SharedState(session)
+  result = run(shared.read_pdf("drawing.pdf", [9, 1]))
+  assert result.startswith("error: pdftotext failed (exit 99)")
+  assert "page out of range" in result
+  assert "successful page" not in result
+
+
 def test_read_docx_fallback_to_stdlib():
   """read_docx should fall back to stdlib zipfile extraction when python-docx is missing."""
   session = FallbackMockSession()

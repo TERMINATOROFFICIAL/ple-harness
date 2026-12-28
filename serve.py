@@ -1821,6 +1821,10 @@ except Exception as e:
     Uses sys.argv to pass the path safely, avoiding Python source injection.
     Falls back to pdftotext (poppler-utils) if pypdf is not installed.
     """
+    if pages is not None and (
+        not isinstance(pages, list) or any(type(page) is not int or page < 1 for page in pages)
+    ):
+      return "error: PDF pages must be a list of positive 1-based integers."
     full_path = self.path(path)
     pages_json = json.dumps(pages) if pages else "null"
     script = (
@@ -1830,7 +1834,9 @@ except Exception as e:
         "pages = json.loads(sys.argv[2]); "
         "r = PdfReader(path); "
         "total = len(r.pages); "
-        "selected = [p-1 for p in pages if 1 <= p <= total] if pages else list(range(total)); "
+        "invalid = [p for p in pages or [] if p > total]; "
+        "sys.exit(f'pages {invalid} out of range; PDF has {total} pages') if invalid else None; "
+        "selected = [p-1 for p in pages] if pages else list(range(total)); "
         "[print(f'--- Page {i+1} ---\\n' + (r.pages[i].extract_text() or '(no text - scanned image)')) for i in selected]"
     )
     cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(full_path)} {shlex.quote(pages_json)}"
@@ -1846,16 +1852,23 @@ except Exception as e:
       # Fallback: try pdftotext (poppler-utils)
       quoted = shlex.quote(full_path)
       if pages:
-        page_args = " ".join(f"-f {p} -l {p}" for p in pages)
-        fallback_cmd = f"for p in {' '.join(str(x) for x in pages)}; do echo \"--- Page $p ---\"; pdftotext -f $p -l $p -layout {quoted} - 2>/dev/null; done"
+        page_list = " ".join(str(page) for page in pages)
+        fallback_cmd = (
+            f'for p in {page_list}; do printf -- "--- Page %s ---\\n" "$p"; '
+            f'pdftotext -f "$p" -l "$p" -layout {quoted} - || exit "$?"; done'
+        )
       else:
-        fallback_cmd = f"pdftotext -layout {quoted} - 2>/dev/null"
+        fallback_cmd = f"pdftotext -layout {quoted} -"
       fb = await self.session.exec(fallback_cmd, timeout_sec=60)
       if fb.get("truncated"):
         return "error: PDF text extraction (pdftotext fallback) output was truncated by the output size limit. Try specific pages."
       if fb.get("exit_code") == 0 and fb.get("output", "").strip():
         return fb["output"] + "\n\n(note: extracted via pdftotext fallback; pypdf not available)"
-      return "error: neither pypdf nor pdftotext is available in the task container. Cannot extract PDF text."
+      if fb.get("exit_code") == 0:
+        return "(no extractable PDF text; try view_image or read_image_ocr)"
+      if fb.get("exit_code") == 127:
+        return "error: neither pypdf nor pdftotext is available in the task container. Cannot extract PDF text."
+      return f"error: pdftotext failed (exit {fb.get('exit_code')}): {fb.get('output', '').strip()}"
     return f"error: {output or 'PDF parsing failed'}"
 
   async def read_docx(self, path: str) -> str:
