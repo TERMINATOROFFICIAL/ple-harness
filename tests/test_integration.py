@@ -423,6 +423,41 @@ def test_cancelling_model_read_closes_stream():
   run(check())
 
 
+def test_context_error_retries_with_smaller_completion():
+  session = MockSession()
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, serve.BASE_TOOLS, "system")
+  error = serve.openai.APIError(
+      "maximum context length is 8192, request contains 1500 input tokens",
+      request=None, body=None,
+  )
+  error.status_code = 400
+  response = MockStream([make_chunk("answer", finish_reason="stop")])
+  create = AsyncMock(side_effect=[error, response])
+  with patch.object(serve.client.chat.completions, "create", create):
+    run(agent.setup(""))
+    assert run(agent.run(until=0)) == "answer"
+
+  first, retry = [call.kwargs["max_completion_tokens"] for call in create.call_args_list]
+  assert first == serve.MAX_OUTPUT_TOKENS
+  assert serve.MIN_OUTPUT < retry < 8192 - serve.CONTEXT_MARGIN
+  assert shared.context_window == 8192
+
+
+def test_context_error_compacts_when_reported_prompt_exceeds_window():
+  session = MockSession()
+  agent = serve.RoleAgent(session, serve.SharedState(session), [], "system")
+  error = serve.openai.APIError(
+      "maximum context length is 8192, request contains 9000 input tokens",
+      request=None, body=None,
+  )
+  error.status_code = 400
+  agent.compact = AsyncMock(return_value=True)
+
+  assert run(agent.recover(error, iter(()), 0))
+  agent.compact.assert_awaited_once_with(force=True, emergency=False)
+
+
 def test_planner_timeout_still_runs_worker():
   session = MockSession()
   session._time_left = 1

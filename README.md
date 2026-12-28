@@ -194,6 +194,7 @@ docker run --rm --network none \
 | Official evaluation preflight | Harbor 0.20.0 and Docker passed the kit preflight. The kit downloaded and validated four pilot task folders at dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. The full snapshot download was interrupted by an HTTP 503. The official live check still stops at missing model proxy settings. |
 | Official task container | Built and started the `data-center-site-model` task container from the pinned pilot download. Its six project input files were visible under `/app/files` with the expected `/filesystem` alias. This check exercised task setup before any model call or grading. |
 | File format validation | 123 tests passed. PDF, Office, and ZIP checks use Python's standard library without requiring `file`. Corrupt ZIP submissions and mismatched image formats are reported to the agent. |
+| Context-window recovery | 125 tests passed. When the provider reports a smaller context window, the harness can retry with a reduced completion budget. If the reported prompt itself is too large, the harness compacts history. Tool schemas and prior tool calls contribute to the local estimate. |
 
 ## Run the official benchmark
 

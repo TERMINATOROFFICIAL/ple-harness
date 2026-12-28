@@ -558,7 +558,7 @@ class RoleAgent:
           stream=True,
           stream_options={"include_usage": True},
           reasoning_effort=EFFORT,
-          max_completion_tokens=MAX_OUTPUT_TOKENS,
+          max_completion_tokens=self.completion_budget(messages, tools_enabled=tool_choice == "auto"),
       )
       async with stream:
         async for chunk in stream:
@@ -585,11 +585,11 @@ class RoleAgent:
       self.prompt_tokens = self.estimate_prompt_tokens()
     return reply
 
-  def estimate_prompt_tokens(self) -> int:
+  def estimate_prompt_tokens(self, messages=None) -> int:
     """Estimates prompt token count.
 
-    Uses actual usage data when available (set via learn_context or
-    stream_completion). Otherwise, falls back to a heuristic:
+    Estimates the messages locally so newly added tool results count before
+    the next model call. Uses these heuristics:
     - Text content: ~4 JSON characters per token
     - Image content: ~750 base64 characters per token (conservative
       estimate for vision patch tokenization; actual consumption
@@ -599,7 +599,7 @@ class RoleAgent:
     known from provider usage metadata.
     """
     total = 0
-    for m in self.messages:
+    for m in self.messages if messages is None else messages:
         content = m.get("content")
         if isinstance(content, str):
             total += len(content) // 4
@@ -617,9 +617,19 @@ class RoleAgent:
                     total += b64_len // 750
                 elif part.get("type") == "tool_use":
                     total += len(json.dumps(part)) // 4
-        elif content is None and m.get("tool_calls"):
+        if m.get("tool_calls"):
             total += len(json.dumps(m["tool_calls"])) // 4
     return total
+
+  def completion_budget(self, messages, tools_enabled=True) -> int:
+    """Leave space for the prompt and tool schemas in a known context window."""
+    if not self.shared.context_window:
+      return MAX_OUTPUT_TOKENS
+    prompt = self.estimate_prompt_tokens(messages)
+    if tools_enabled and self.tools:
+      prompt += len(json.dumps(self.tools)) // 4
+    available = self.shared.context_window - prompt - CONTEXT_MARGIN
+    return min(MAX_OUTPUT_TOKENS, max(MIN_OUTPUT, available))
 
   def learn_context(self, error: str) -> bool:
     """Extracts context window and prompt token counts from error message."""
@@ -876,7 +886,16 @@ class RoleAgent:
     status = getattr(exc, "status_code", None)
     error_str = str(exc)
     if status == 400 and CONTEXT_FULL.search(error_str):
-      self.learn_context(error_str)
+      previous_budget = self.completion_budget(self.messages)
+      reported_prompt = self.learn_context(error_str)
+      new_budget = self.completion_budget(self.messages)
+      prompt_fits = (
+          not reported_prompt
+          or self.prompt_tokens + CONTEXT_MARGIN + MIN_OUTPUT < self.shared.context_window
+      )
+      if prompt_fits and MIN_OUTPUT < new_budget < previous_budget:
+        await self.session.log(f"context: reduced completion budget to {new_budget} tokens")
+        return True
       # Track consecutive context-full errors to escalate to emergency mode
       if not hasattr(self, "_context_full_count"):
         self._context_full_count = 0
