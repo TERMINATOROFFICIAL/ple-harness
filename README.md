@@ -174,6 +174,7 @@ python tests/test_harness.py
 | Baseline at `5345377` | 115 tests passed. |
 | Bounded planner and fallback | 117 tests passed, including a stalled planner and a planner API failure. Planning wrap-up now fits within its allocation, and completed checklist registrations survive the fallback. |
 | Verifier recovery and post-repair checks | 119 tests passed. An interrupted verifier stream cannot reuse the worker's answer as its verdict. A provider failure preserves the worker's answer, and the final repair can receive a fresh check. |
+| Official kit validation | The manifest passed validation with kit revision `40357c9`. In the Cloud workspace, the upstream Docker builder stopped on a TLS certificate error while installing its own tools. Live smoke tests and dev-set grading remain pending. |
 
 ## Run the official benchmark
 
