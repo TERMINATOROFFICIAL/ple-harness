@@ -200,6 +200,7 @@ docker run --rm --network none \
 | Reliability build | The official kit validated the manifest and built the Docker image for `ffe4a09`. The checked-in WebSocket smoke test passed against that image with a stub model. |
 | Offline PDF extraction | 129 tests passed. Page selections are validated before extraction, and the Poppler fallback reports a failed page instead of silently returning a partial result. Empty text and missing local tools have separate messages. |
 | Offline workbook and drawing inspection | 130 tests passed. Both Excel readers returned only rows 1–2 across 11 tabs of an official pilot workbook. The standard-library reader passed with Docker networking disabled. PyMuPDF and Poppler each rendered more than 250,000 PNG bytes from a pilot PDF, transferred the image outside the 100,000-byte text cap, and removed the temporary image. |
+| Offline task input checks | The Poppler text fallback extracted page 1 of an official pilot PDF and reported an out-of-range page. The harness also loaded all seven PNG drawings from the mechanical pilot. The official kit validated and rebuilt `4a5fdeb`, and its serve image passed the WebSocket smoke test with Docker networking disabled. |
 
 ## Working in an offline task container
 
