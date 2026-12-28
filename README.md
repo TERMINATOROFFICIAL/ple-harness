@@ -167,6 +167,17 @@ python -m pytest tests/ -v
 python tests/test_harness.py
 ```
 
+To smoke-test a Docker serve image built by `kit build`, run this from the
+harness repo. Set `PLE_SERVE_IMAGE` to the tag printed by the kit. The test
+runs with networking disabled and uses a model stub on the container's
+loopback interface.
+
+```bash
+docker run --rm --network none \
+  --mount "type=bind,src=$PWD/tests/container_smoke.py,dst=/tmp/container_smoke.py,readonly" \
+  "$PLE_SERVE_IMAGE" /opt/harness/venv/bin/python /tmp/container_smoke.py
+```
+
 ## Development log
 
 | Change | Local evidence |
@@ -178,6 +189,7 @@ python tests/test_harness.py
 | Docker protocol smoke test | The serve image accepted a WebSocket task, handled a streamed model tool call, wrote the expected bytes through the evaluator protocol, and sent a verified final response. The model and evaluator were local stubs. The official `kit check` stops at the model stage until `MODEL_PROXY_URL` and `MODEL_PROXY_KEY` are configured. Dev-set grading also requires gated dataset access. |
 | Model stream cleanup | 120 tests passed. A cancellation regression test confirms that a stalled model stream closes when its task is cancelled, releasing the HTTP response before the next role runs. |
 | Missing deliverable check | 121 tests passed. A missing registered path detected by the integrity snapshot blocks a verifier `PASS` and gives the worker the exact path to repair. A second review confirms the repaired output. |
+| Repeatable container test | Checked in the Docker smoke test and reran it successfully against the image built from `e8ad9df`. The official kit also revalidated the manifest. |
 
 ## Run the official benchmark
 
