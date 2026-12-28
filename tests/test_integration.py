@@ -340,6 +340,45 @@ def test_verifier_integrity_warning_allows_fix_round():
   assert "verification_status=GAPS_FOUND" in session._logs
 
 
+def test_planner_timeout_still_runs_worker():
+  session = MockSession()
+  session._time_left = 1
+  roles = []
+
+  async def role_run(agent, until, final=False):
+    roles.append(agent.role)
+    if agent.role == "planner":
+      await asyncio.Event().wait()
+    return "worker completed without a plan"
+
+  with (
+      patch.object(serve, "PLAN_SHARE", 0.02),
+      patch.object(serve.RoleAgent, "run", role_run),
+  ):
+    result = run(serve.solve(session))
+
+  assert roles == ["planner", "worker"]
+  assert result == "worker completed without a plan"
+  assert "stage=plan timeout; continuing to worker" in session._logs
+
+
+def test_planner_model_failure_still_runs_worker():
+  session = MockSession()
+  session._time_left = 1
+
+  async def role_run(agent, until, final=False):
+    if agent.role == "planner":
+      raise serve.openai.APIError("provider failure", request=None, body=None)
+    assert agent.messages[-1]["content"] == session.instruction
+    return "worker recovery"
+
+  with patch.object(serve.RoleAgent, "run", role_run):
+    result = run(serve.solve(session))
+
+  assert result == "worker recovery"
+  assert "stage=plan error=APIError; continuing to worker" in session._logs
+
+
 if __name__ == "__main__":
   tests = [
       (name, func)

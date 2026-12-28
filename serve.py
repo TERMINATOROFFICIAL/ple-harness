@@ -2652,13 +2652,25 @@ async def solve(session: taskbridge.Session) -> str:
       verifier_tools += [MCP_FIND_TOOL, MCP_CALL_TOOL]
 
   planner = RoleAgent(session, shared, planner_tools, PLANNER, read_only=True, role="planner")
-  await planner.setup(mcp_section)
-  plan = await planner.run(until(1 - plan_share))
+  plan_floor = until(1 - plan_share)
+  remaining = session.time_left()
+  plan_window = None if remaining is None else max(0, remaining - plan_floor)
+  # Include the planner's final response in its allocation.
+  plan_wrap = 0 if total is None else min(WRAP_UP_SEC, total * plan_share / 5)
+  plan = ""
+  try:
+    async with asyncio.timeout(plan_window):
+      await planner.setup(mcp_section)
+      plan = await planner.run(plan_floor + plan_wrap)
+  except TimeoutError:
+    await session.log("stage=plan timeout; continuing to worker")
+  except openai.APIError as exc:
+    await session.log(f"stage=plan error={type(exc).__name__}; continuing to worker")
   await session.log(f"stage=plan complete chars={len(plan)}")
 
   # Phase 2: Worker (all tools)
   worker = RoleAgent(session, shared, worker_tools, WORKER, role="worker")
-  await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}")
+  await worker.setup(mcp_section, extra_user=f"\n\n## Plan\n{plan}" if plan else "")
   summary = await worker.run(until(check_share), final=True)
   await session.log(f"stage=worker complete chars={len(summary)}")
 
@@ -2700,7 +2712,7 @@ async def solve(session: taskbridge.Session) -> str:
     })
     summary = await worker.run(WRAP_UP_SEC, final=True) or summary
 
-  final = summary or session.final_message or "Task completed."
+  final = summary or session.final_message or "The harness did not produce a final answer."
   await session.log(f"verification_status={verification_status}")
   return final
 
