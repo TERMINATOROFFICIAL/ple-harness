@@ -190,6 +190,7 @@ docker run --rm --network none \
 | Model stream cleanup | 120 tests passed. A cancellation regression test confirms that a stalled model stream closes when its task is cancelled, releasing the HTTP response before the next role runs. |
 | Missing deliverable check | 121 tests passed. A missing registered path detected by the integrity snapshot blocks a verifier `PASS` and gives the worker the exact path to repair. A second review confirms the repaired output. |
 | Repeatable container test | Checked in the Docker smoke test and reran it successfully against the image built from `e8ad9df`. The official kit also revalidated the manifest. |
+| Official evaluation preflight | Harbor 0.20.0 and Docker passed the kit preflight. The kit downloaded and validated four pilot task folders at dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. The full snapshot download was interrupted by an HTTP 503. The official live check still stops at missing model proxy settings. |
 
 ## Run the official benchmark
 
@@ -206,6 +207,26 @@ uv run python -m kit check ../ple-harness --env-file local.env
 ```
 
 For a baseline comparison, run the same tasks with the same model, judge, and concurrency on `5345377` and the candidate. Record the harness and dataset revisions, per-task scores, missing measurements, runtime, and token usage in `experiments/`. The local tests exercise harness behavior. Dev-set scores and the 29 submission artifacts are pending an official run.
+
+For a first comparison, use four tasks with automated checks, one per
+discipline. Use the same pinned dataset files and one trial at a time for
+both harnesses. Write each run to a separate directory so the results can
+be paired by task ID.
+
+```bash
+PLE_PILOT_TASKS=wind-diaphragm-shear,data-center-site-model,mv-conveyance-study,data-hall-mep-routing
+uv run python eval/run.py ../ple-baseline --env-file local.env \
+  --tasks-dir "$PLE_TASKS_DIR" --tasks "$PLE_PILOT_TASKS" --trials 1 \
+  --no-export --out runs/ple-pilot-baseline
+uv run python eval/run.py ../ple-harness --env-file local.env \
+  --tasks-dir "$PLE_TASKS_DIR" --tasks "$PLE_PILOT_TASKS" --trials 1 \
+  --no-export --out runs/ple-pilot-candidate
+```
+
+Here `../ple-baseline` is a checkout of `5345377`, and `PLE_TASKS_DIR`
+points to the pinned snapshot's `tasks/` directory. With `--tasks-dir`,
+record the dataset revision alongside the results because the evaluator
+records the local directory path.
 
 ## License
 
