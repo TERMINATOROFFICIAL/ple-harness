@@ -383,6 +383,35 @@ def test_missing_registered_deliverable_overrides_model_pass():
   assert "verification_status=VERIFIED" in session._logs
 
 
+def test_empty_and_symlinked_deliverables_override_model_pass():
+  session = MockSession()
+  session.set_file("empty.zip", b"")
+  session.set_symlink("model.ifc", "input.ifc")
+  worker_feedback = []
+
+  async def role_run(agent, until, final=False):
+    if agent.role == "planner":
+      agent.shared.register_deliverable("empty.zip", "zip")
+      agent.shared.register_deliverable("model.ifc", "ifc")
+      return "plan"
+    if agent.role == "verifier":
+      return "PASS"
+    message = agent.messages[-1]["content"]
+    if "found these gaps" in message:
+      worker_feedback.append(message)
+      session.set_file("empty.zip", b"submission")
+      session._symlinks.pop("model.ifc")
+      session.set_file("model.ifc", b"model")
+    return "summary"
+
+  with patch.object(serve.RoleAgent, "run", role_run):
+    assert run(serve.solve(session)) == "summary"
+
+  assert len(worker_feedback) == 1
+  assert "non-empty files: empty.zip, model.ifc" in worker_feedback[0]
+  assert "verification_status=VERIFIED" in session._logs
+
+
 def test_incomplete_verifier_stream_does_not_reuse_worker_answer():
   session = MockSession()
   session.final_message = "PASS"

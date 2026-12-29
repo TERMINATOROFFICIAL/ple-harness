@@ -204,6 +204,7 @@ docker run --rm --network none \
 | Offline task input checks | The Poppler text fallback extracted page 1 of an official pilot PDF and reported an out-of-range page. The harness also loaded all seven PNG drawings from the mechanical pilot. The official kit validated and rebuilt `4a5fdeb`, and its serve image passed the WebSocket smoke test with Docker networking disabled. |
 | Offline CAD checks | 131 tests passed. In Docker with networking disabled and optional CAD libraries unavailable, all three IFCs and nine DXFs under the official pilot's project inputs passed the structural checks and returned entity counts. With the optional libraries installed in a separate local environment, nine DXF drawings and two IFCs returned bounds. The third IFC contained no represented geometry and reported that explicitly. |
 | CAD build verification | The official kit validated and rebuilt `e270493`. The packaged serve image passed the WebSocket smoke test and repeated the checks on all 12 pilot CAD files with Docker networking disabled. |
+| Pilot integration audit | 135 tests passed. Streamed calls with missing IDs now get matching result IDs, and malformed write paths return a tool error without aborting the round. Checklist and facts updates run before dependent reads. Empty or symlinked deliverables block a verifier pass, and a workspace directory alias remains usable. |
 
 ## Working in an offline task container
 

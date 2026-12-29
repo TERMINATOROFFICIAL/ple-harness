@@ -973,7 +973,9 @@ class RoleAgent:
         continue
       incomplete_count = 0  # Reset on successful completion
       arguments = []
-      for call in reply.calls.values():
+      for index, call in enumerate(reply.calls.values()):
+        if not call["id"]:
+          call["id"] = f"call_{len(self.messages)}_{index}"
         try:
           args = json.loads(call["arguments"] or "{}")
           if not isinstance(args, dict):
@@ -1050,12 +1052,14 @@ class RoleAgent:
         target = None
         if name in WRITE_TOOLS:
           target = _write_target(name, args)
-          if target:
+          if isinstance(target, str) and target:
             kind = "write"
             target = _normalize_path(target)
           else:
             kind = "barrier"
-        elif name == "bash":
+        elif name in ("bash", "register_deliverable"):
+          kind = "barrier"
+        elif name == "facts_ledger" and isinstance(args, dict) and args.get("action") != "get":
           kind = "barrier"
         elif name == "mcp_call" and isinstance(args, dict):
           wrapped_name = str(args.get("tool", ""))
@@ -1080,7 +1084,7 @@ class RoleAgent:
 
       semaphore = asyncio.Semaphore(8)
 
-      async def execute_call(call, args, idx):
+      async def execute_call(call, args):
         async with semaphore:
           # Log operational metadata only — never tool arguments
           await self.session.log(f"tool={call['name']} parallel")
@@ -1089,7 +1093,7 @@ class RoleAgent:
               if isinstance(args, dict)
               else args
           )
-          call_id = call["id"] or f"call_{idx}"
+          call_id = call["id"]
           # Handle image markers: return tool message + image user message(s)
           if isinstance(result, dict) and "_images" in result:
             # Multiple images from MCP: create one user message with all images
@@ -1118,11 +1122,9 @@ class RoleAgent:
           return ({"role": "tool", "tool_call_id": call_id, "content": result}, None)
 
       all_results = {}  # orig_idx -> result
-      base_idx = len(self.messages)
-
       async def run_one(orig_idx, call, args):
         try:
-          result = await execute_call(call, args, base_idx + orig_idx)
+          result = await execute_call(call, args)
         except Exception as e:
           result = e
         all_results[orig_idx] = result
@@ -1157,10 +1159,9 @@ class RoleAgent:
       # assistant's tool_calls must come before any user messages
       tool_messages = []
       image_messages = []
-      for i, (call, result) in enumerate(zip(reply.calls.values(), results)):
+      for call, result in zip(reply.calls.values(), results):
         if isinstance(result, Exception):
-          call_id = call["id"] or f"call_{len(self.messages) + i}"
-          tool_messages.append({"role": "tool", "tool_call_id": call_id, "content": f"error: {result}"})
+          tool_messages.append({"role": "tool", "tool_call_id": call["id"], "content": f"error: {result}"})
           continue
         tool_msg, image_msg = result
         tool_messages.append(tool_msg)
@@ -1249,6 +1250,7 @@ def digest(path):
     h = hashlib.sha256()
     if os.path.islink(path):
         update(h, b'symlink', os.readlink(path).encode())
+        return 'symlink:' + h.hexdigest()
     elif os.path.isdir(path):
         update(h, b'dir')
         for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
@@ -1273,6 +1275,8 @@ def digest(path):
                 else:
                     update(h, b'other', rel)
     elif os.path.isfile(path):
+        if os.path.getsize(path) == 0:
+            return 'empty'
         update(h, b'file')
         file_digest(h, path)
     elif os.path.exists(path):
@@ -1306,7 +1310,8 @@ print(json.dumps(result, sort_keys=True))"""
       checksums = json.loads(result.get("output", ""))
     except (TypeError, ValueError):
       return None, "snapshot output was not valid JSON"
-    if not isinstance(checksums, dict) or set(checksums) != set(paths):
+    if (not isinstance(checksums, dict) or set(checksums) != set(paths)
+        or not all(isinstance(digest, str) for digest in checksums.values())):
       return None, "snapshot output was incomplete"
     return checksums, None
 
@@ -2422,10 +2427,12 @@ img.crop(box).save(sys.argv[3])"""
         expected_format = checklist_entry.get("format", "")
         label = f"{path} [{expected_format}]"
       try:
-        result = await self.session.exec(f"test -f {quoted} && echo 'EXISTS' || echo 'MISSING'")
-        exists = "EXISTS" in result.get("output", "")
+        result = await self.session.exec(
+            f"test -f {quoted} && test ! -L {quoted} && echo 'EXISTS' || echo 'MISSING'"
+        )
+        exists = result.get("output", "").strip() == "EXISTS"
         if not exists:
-          report.append(f"  FAIL: {label} — MISSING")
+          report.append(f"  FAIL: {label} — MISSING or not a regular file")
           all_ok = False
           continue
         # Check file size
@@ -2796,8 +2803,10 @@ async def solve(session: taskbridge.Session) -> str:
       await session.log(f"verifier integrity warning: {checksum_issue}")
     missing_paths = [path for path, digest in (checksums_before or {}).items()
                      if digest == "missing"]
+    invalid_paths = [path for path, digest in (checksums_before or {}).items()
+                     if digest == "empty" or digest.startswith("symlink:")]
     normalized = verdict.strip("*_. \r\n\t").upper()
-    is_pass = normalized == "PASS" and not snap_err and not checksum_issue and not missing_paths
+    is_pass = normalized == "PASS" and not (snap_err or checksum_issue or missing_paths or invalid_paths)
     if is_pass:
       verification_status = "VERIFIED"
       break
@@ -2813,6 +2822,8 @@ async def solve(session: taskbridge.Session) -> str:
                   "(verifier returned no verdict - please double-check all deliverables)")
     if missing_paths:
       gaps.append("Registered deliverables missing at review: " + ", ".join(missing_paths))
+    if invalid_paths:
+      gaps.append("Replace empty or symlinked deliverables with non-empty files: " + ", ".join(invalid_paths))
     if snap_err or checksum_issue:
       gaps.append("Integrity warning: deliverable snapshot/check failed; please re-check the deliverables.")
     gap_text = "\n".join(gaps)

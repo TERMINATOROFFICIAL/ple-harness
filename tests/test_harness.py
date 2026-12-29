@@ -70,7 +70,7 @@ class MockSession:
       def digest(path):
         norm = self._normalize(path)
         if norm in self._files:
-          return hashlib.sha256(self._files[norm]).hexdigest()
+          return hashlib.sha256(self._files[norm]).hexdigest() if self._files[norm] else "empty"
         if norm in self._symlinks:
           return "symlink:" + self._symlinks[norm]
         prefix = norm.rstrip("/") + "/"
@@ -363,6 +363,36 @@ def test_check_deliverables_tool():
   result = run(agent.run_tool("check_deliverables", {"paths": ["out/report.md", "out/missing.txt"]}))
   assert "PASS: out/report.md" in result
   assert "FAIL: out/missing.txt" in result
+
+
+def test_check_deliverables_rejects_leaf_symlink_but_accepts_parent_alias():
+  import subprocess
+
+  with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    physical = root / "files"
+    physical.mkdir()
+    alias = root / "workspace"
+    alias.symlink_to(physical, target_is_directory=True)
+    report = physical / "report.md"
+    report.write_text("report")
+    (physical / "link.md").symlink_to(report)
+    session = MockSession(workdir=str(alias))
+
+    async def execute(command, timeout_sec=120):
+      completed = subprocess.run(
+          ["bash", "-c", command], capture_output=True, text=True, timeout=timeout_sec,
+      )
+      return {"exit_code": completed.returncode, "output": completed.stdout + completed.stderr}
+
+    session.exec = execute
+    shared = serve.SharedState(session)
+    results = run(shared.verify_deliverables(["report.md", "link.md"]))
+    assert "PASS: report.md" in results
+    assert "FAIL: link.md" in results
+    checksums, issue = run(shared.snapshot_checksums(["link.md"]))
+    assert issue is None
+    assert checksums["link.md"].startswith("symlink:")
 
 
 def test_read_only_blocks_mcp_call():
@@ -1725,6 +1755,50 @@ def run_agent_with_calls(calls, run_tool):
   agent._stream_with_timeout = AsyncMock(side_effect=[make_tool_reply(calls), final])
   agent.run_tool = run_tool
   return run(agent.run(until=0))
+
+
+def test_tool_round_keeps_matching_ids_and_continues_after_invalid_path():
+  session = MockSession()
+  session.set_file("input.txt", "project input")
+  agent = serve.RoleAgent(session, serve.SharedState(session), [], "test")
+  reply = make_tool_reply([
+      ("write_file", {"path": 42, "content": "x"}),
+      ("read_file", {"path": "input.txt"}),
+  ])
+  for call in reply.calls.values():
+    call["id"] = ""
+  final = serve.Reply()
+  final.finish, final.text = "stop", "done"
+  agent._stream_with_timeout = AsyncMock(side_effect=[reply, final])
+
+  assert run(agent.run(until=0)) == "done"
+  pending = agent.messages[0]["tool_calls"]
+  results = agent.messages[1:3]
+  assert [call["id"] for call in pending] == [msg["tool_call_id"] for msg in results]
+  assert len({call["id"] for call in pending}) == 2
+  assert results[0]["content"].startswith("error:")
+  assert "project input" in results[1]["content"]
+
+
+def test_scheduler_orders_checklist_and_ledger_updates_before_dependent_reads():
+  events = []
+
+  async def fake_run_tool(name, args):
+    label = args.get("action", name)
+    events.append(("start", label))
+    await asyncio.sleep(0)
+    events.append(("end", label))
+    return "ok"
+
+  calls = [
+      ("register_deliverable", {"path": "out/report.md", "format": "md"}),
+      ("check_deliverables", {"paths": []}),
+      ("facts_ledger", {"action": "add", "fact": "span = 4 m"}),
+      ("facts_ledger", {"action": "get"}),
+  ]
+  assert run_agent_with_calls(calls, fake_run_tool) == "done"
+  assert events.index(("end", "register_deliverable")) < events.index(("start", "check_deliverables"))
+  assert events.index(("end", "add")) < events.index(("start", "get"))
 
 
 def test_scheduler_preserves_write_order_and_parallelizes_independent_files():
