@@ -205,6 +205,8 @@ docker run --rm --network none \
 | Offline CAD checks | 131 tests passed. In Docker with networking disabled and optional CAD libraries unavailable, all three IFCs and nine DXFs under the official pilot's project inputs passed the structural checks and returned entity counts. With the optional libraries installed in a separate local environment, nine DXF drawings and two IFCs returned bounds. The third IFC contained no represented geometry and reported that explicitly. |
 | CAD build verification | The official kit validated and rebuilt `e270493`. The packaged serve image passed the WebSocket smoke test and repeated the checks on all 12 pilot CAD files with Docker networking disabled. |
 | Pilot integration audit | 135 tests passed. Streamed calls with missing IDs now get matching result IDs, and malformed write paths return a tool error without aborting the round. Checklist and facts updates run before dependent reads. Empty or symlinked deliverables block a verifier pass, and a workspace directory alias remains usable. |
+| Official grader controls | All four pilot `test.sh` scripts passed shell syntax checks. In isolated Docker containers with networking disabled, all four original grader entry points returned zero for missing submissions. The civil grader also returned a numeric reward for the dataset-provided example IFC. These were control inputs. |
+| Audit build | The kit validated and rebuilt `7d2f365`. The offline WebSocket smoke test passed against that image and verified that an omitted tool-call ID was consistent in the next streamed request. |
 
 ## Working in an offline task container
 
@@ -278,6 +280,20 @@ Here `../ple-baseline` is a checkout of `5345377`, and `PLE_TASKS_DIR`
 points to the pinned snapshot's `tasks/` directory. With `--tasks-dir`,
 record the dataset revision alongside the results because the evaluator
 records the local directory path.
+
+### Remaining evaluation checks
+
+The full Harbor no-op job hit Cloud Docker setup errors before grading.
+Dependency downloads needed the Cloud CA, and the Harbor sidecar's
+`nftables` rules failed to install on this runtime. The direct grader
+controls used disposable containers with Docker networking disabled, and
+the two verifier images that fetched dependencies used the CA during the
+build. A full run still needs a working Harbor environment and live model
+access.
+
+`kit artifacts` currently finds zero usable dev-task artifacts out of 29.
+Export the harness's own outputs from the official evaluation before
+submission. The grader controls are kept outside the submission tree.
 
 ## License
 

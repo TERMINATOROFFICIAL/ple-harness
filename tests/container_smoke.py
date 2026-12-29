@@ -23,7 +23,7 @@ class ModelStub(BaseHTTPRequestHandler):
         turn = self.server.turns
         if turn == 2:
             delta = {"tool_calls": [{
-                "index": 0, "id": "write-smoke", "type": "function",
+                "index": 0, "type": "function",
                 "function": {"name": "write_file", "arguments": json.dumps({
                     "path": "report.md", "content": "Smoke test deliverable\n",
                 })},
@@ -31,7 +31,10 @@ class ModelStub(BaseHTTPRequestHandler):
             finish = "tool_calls"
         else:
             if turn == 3:
-                assert request["messages"][-1]["role"] == "tool"
+                assistant, tool_result = request["messages"][-2:]
+                assert tool_result["role"] == "tool"
+                call_id = assistant["tool_calls"][0]["id"]
+                assert call_id and call_id == tool_result["tool_call_id"]
             delta = {"content": {1: "Write report.md", 3: "Created report.md", 4: "PASS"}[turn]}
             finish = "stop"
         chunk = {"id": "smoke", "object": "chat.completion.chunk", "created": 0,
