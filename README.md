@@ -208,6 +208,7 @@ docker run --rm --network none \
 | Official grader controls | All four pilot `test.sh` scripts passed shell syntax checks. In isolated Docker containers with networking disabled, all four original grader entry points returned zero for missing submissions. The civil grader also returned a numeric reward for the dataset-provided example IFC. These were control inputs. |
 | Audit build | The kit validated and rebuilt `7d2f365`. The offline WebSocket smoke test passed against that image and verified that an omitted tool-call ID was consistent in the next streamed request. |
 | Complete official dev set | Staged all 29 task folders and 33,410 files from dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. All 513 large-file payloads matched their pinned sizes and hashes. The kit's task-directory hash matched the release manifest for each task, and all 29 verifier entry points passed shell syntax checks. |
+| Tool deadlines | 137 tests passed. The harness caps shell commands at the active role's remaining work time. Queued tools that reach wrap-up get an explicit skipped result, while completed tools keep their results. In-flight non-shell operations can still finish after wrap-up starts. |
 
 ## Working in an offline task container
 

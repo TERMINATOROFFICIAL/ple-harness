@@ -939,7 +939,7 @@ class RoleAgent:
     MAX_INCOMPLETE = 3
     while True:
       left = self.session.time_left()
-      wrap_up = left is not None and left < until
+      wrap_up = left is not None and left <= until
       if wrap_up and self.messages[-1:] != [WRAP_UP]:
         self.messages.append(dict(WRAP_UP))
       try:
@@ -1086,6 +1086,15 @@ class RoleAgent:
 
       async def execute_call(call, args):
         async with semaphore:
+          remaining = self.session.time_left()
+          if remaining is not None:
+            available = remaining - until
+            if available < 1:
+              return ({"role": "tool", "tool_call_id": call["id"],
+                       "content": "error: tool skipped because this role is wrapping up"}, None)
+            if call["name"] == "bash" and isinstance(args, dict):
+              requested_timeout = int(args.get("timeout_sec", 120))
+              args = {**args, "timeout_sec": min(requested_timeout, int(available))}
           # Log operational metadata only — never tool arguments
           await self.session.log(f"tool={call['name']} parallel")
           result = (
@@ -1821,9 +1830,6 @@ except Exception as e:
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     """Executes a command with bash in the task container."""
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
-    left = self.session.time_left()
-    if left is not None:
-      cap = min(cap, max(1, int(left - WRAP_UP_SEC)))
     timeout = max(1, min(int(timeout_sec), cap))
     result = await self.session.exec(command, timeout)
     note = " (timed out)" if result.get("timed_out") else ""

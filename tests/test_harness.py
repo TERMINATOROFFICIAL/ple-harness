@@ -1801,6 +1801,49 @@ def test_scheduler_orders_checklist_and_ledger_updates_before_dependent_reads():
   assert events.index(("end", "add")) < events.index(("start", "get"))
 
 
+def test_role_clamps_shell_timeout_and_skips_queued_work_at_wrap_up():
+  session = MockSession()
+  session._time_left = 250
+  agent = serve.RoleAgent(session, serve.SharedState(session), [], "test")
+  reply = make_tool_reply([
+      ("bash", {"command": "inspect inputs", "timeout_sec": 90}),
+      ("write_file", {"path": "late.txt", "content": "late"}),
+  ])
+  final = serve.Reply()
+  final.finish, final.text = "stop", "done"
+  agent._stream_with_timeout = AsyncMock(side_effect=[reply, final])
+
+  async def run_tool(name, args):
+    assert name == "bash"
+    assert args["timeout_sec"] == 10
+    session._time_left = 240
+    return "shell finished"
+
+  agent.run_tool = AsyncMock(side_effect=run_tool)
+  assert run(agent.run(until=240)) == "done"
+  assert agent.run_tool.await_count == 1
+  results = [message for message in agent.messages if message["role"] == "tool"]
+  assert results[0]["content"] == "shell finished"
+  assert "skipped" in results[1]["content"]
+  assert results[1]["tool_call_id"] == reply.calls[1]["id"]
+  assert agent._stream_with_timeout.call_args.kwargs["allow_tools"] is False
+
+
+def test_short_task_shell_uses_remaining_role_time():
+  session = MockSession()
+  session._time_left = 25
+  session.exec = AsyncMock(return_value={"exit_code": 0, "output": "ok"})
+  shared = serve.SharedState(session)
+  agent = serve.RoleAgent(session, shared, [], "test")
+  reply = make_tool_reply([("bash", {"command": "inspect inputs"})])
+  final = serve.Reply()
+  final.finish, final.text = "stop", "done"
+  agent._stream_with_timeout = AsyncMock(side_effect=[reply, final])
+
+  assert run(agent.run(until=5)) == "done"
+  session.exec.assert_awaited_once_with("inspect inputs", 20)
+
+
 def test_scheduler_preserves_write_order_and_parallelizes_independent_files():
   events = []
   active = 0
