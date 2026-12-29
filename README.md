@@ -207,6 +207,7 @@ docker run --rm --network none \
 | Pilot integration audit | 135 tests passed. Streamed calls with missing IDs now get matching result IDs, and malformed write paths return a tool error without aborting the round. Checklist and facts updates run before dependent reads. Empty or symlinked deliverables block a verifier pass, and a workspace directory alias remains usable. |
 | Official grader controls | All four pilot `test.sh` scripts passed shell syntax checks. In isolated Docker containers with networking disabled, all four original grader entry points returned zero for missing submissions. The civil grader also returned a numeric reward for the dataset-provided example IFC. These were control inputs. |
 | Audit build | The kit validated and rebuilt `7d2f365`. The offline WebSocket smoke test passed against that image and verified that an omitted tool-call ID was consistent in the next streamed request. |
+| Complete official dev set | Staged all 29 task folders and 33,410 files from dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. All 513 large-file payloads matched their pinned sizes and hashes. The kit's task-directory hash matched the release manifest for each task, and all 29 verifier entry points passed shell syntax checks. |
 
 ## Working in an offline task container
 
@@ -280,6 +281,15 @@ Here `../ple-baseline` is a checkout of `5345377`, and `PLE_TASKS_DIR`
 points to the pinned snapshot's `tasks/` directory. With `--tasks-dir`,
 record the dataset revision alongside the results because the evaluator
 records the local directory path.
+
+The Cloud workspace now has the full verified snapshot outside the harness
+repository. To reuse it for the full run, set `PLE_TASKS_DIR` to
+`/workspace/scratch/ple-dataset-git/a10b6d1b56534e2b029615b9df903e13d0a20ad7/tasks`
+and run the evaluator without a task filter:
+
+```bash
+uv run python eval/run.py ../ple-harness --env-file local.env --tasks-dir "$PLE_TASKS_DIR"
+```
 
 ### Remaining evaluation checks
 
