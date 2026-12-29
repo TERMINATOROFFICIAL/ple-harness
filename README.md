@@ -209,6 +209,8 @@ docker run --rm --network none \
 | Audit build | The kit validated and rebuilt `7d2f365`. The offline WebSocket smoke test passed against that image and verified that an omitted tool-call ID was consistent in the next streamed request. |
 | Complete official dev set | Staged all 29 task folders and 33,410 files from dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. All 513 large-file payloads matched their pinned sizes and hashes. The kit's task-directory hash matched the release manifest for each task, and all 29 verifier entry points passed shell syntax checks. |
 | Tool deadlines | 137 tests passed. The harness caps shell commands at the active role's remaining work time. Queued tools that reach wrap-up get an explicit skipped result, while completed tools keep their results. In-flight non-shell operations can still finish after wrap-up starts. |
+| Full dev-set verifier preflight | All 29 task digests matched the release manifest on recheck. Shell syntax checks passed for all 29 verifier entry points, and Python syntax checks passed for 38 top-level verifier files. All 12 checks-only graders returned the expected zero for missing submissions in isolated Docker controls. The remaining 17 tasks use a judge. |
+| Harbor offline control | After reclaiming Docker disk space, a Harbor 0.20.0 `nop` trial for `data-center-site-model` completed with zero trial errors and returned a zero reward. A local adapter used Docker's `network_mode: none` for both task and verifier containers. The separate `frame-extension-method` control also completed, bringing the direct checks-only controls to 12 of 12. |
 
 ## Working in an offline task container
 
@@ -294,13 +296,15 @@ uv run python eval/run.py ../ple-harness --env-file local.env --tasks-dir "$PLE_
 
 ### Remaining evaluation checks
 
-The full Harbor no-op job hit Cloud Docker setup errors before grading.
+The standard Harbor job hit Cloud Docker setup errors before grading.
 Dependency downloads needed the Cloud CA, and the Harbor sidecar's
-`nftables` rules failed to install on this runtime. The direct grader
-controls used disposable containers with Docker networking disabled, and
-the two verifier images that fetched dependencies used the CA during the
-build. A full run still needs a working Harbor environment and live model
-access.
+`nftables` rules failed to install on this runtime. The completed Harbor
+control used a scratch copy of the civil task with Docker networking
+disabled for both containers and a verifier image based on the task image.
+The official dataset snapshot and live evaluator configuration were
+unchanged. The direct grader controls also ran with Docker networking
+disabled. Live scoring still needs model access and runtime support for
+the official Harbor network policy.
 
 `kit artifacts` currently finds zero usable dev-task artifacts out of 29.
 Export the harness's own outputs from the official evaluation before
