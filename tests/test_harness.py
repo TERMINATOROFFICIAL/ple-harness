@@ -1326,6 +1326,45 @@ def test_validate_cad_ifc_bounds_implemented():
   assert "min" in result and "max" in result, f"Expected bounds output, got: {result}"
 
 
+def test_ifc_bounds_consumes_flat_world_space_vertices():
+  from contextlib import redirect_stdout
+  from io import StringIO
+  from types import ModuleType, SimpleNamespace
+
+  session = MockSession()
+  shared = serve.SharedState(session)
+  module = ModuleType("ifcopenshell")
+  geometry = ModuleType("ifcopenshell.geom")
+  module.geom = geometry
+  products = [SimpleNamespace(Representation=True), SimpleNamespace(Representation=None)]
+  module.open = lambda path: SimpleNamespace(by_type=lambda name: products)
+  settings = MagicMock()
+  geometry.settings = lambda: settings
+  geometry.create_shape = MagicMock(return_value=SimpleNamespace(
+      geometry=SimpleNamespace(verts=(20.0, 30.0, 40.0, 24.0, 25.0, 42.0)),
+  ))
+
+  async def execute_bounds(command, timeout_sec=120):
+    _, _, source, *args = shlex.split(command)
+    stdout = StringIO()
+    with (
+        patch.dict(sys.modules, {"ifcopenshell": module, "ifcopenshell.geom": geometry}),
+        patch.object(sys, "argv", ["-c", *args]),
+        redirect_stdout(stdout),
+    ):
+      exec(compile(source, "<ifc-bounds>", "exec"), {})
+    return {"exit_code": 0, "output": stdout.getvalue()}
+
+  session.exec = execute_bounds
+  report = json.loads(run(shared.validate_cad("model.ifc", "bounds")))
+  settings.set.assert_called_once_with("use-world-coords", True)
+  geometry.create_shape.assert_called_once_with(settings, products[0])
+  assert report["min"] == [20.0, 25.0, 40.0]
+  assert report["max"] == [24.0, 30.0, 42.0]
+  assert report["products_without_representation"] == 1
+  assert report["units"] == "m"
+
+
 def test_validate_cad_error_propagates_exit_code():
   """CAD script errors should propagate as non-zero exit with error message."""
   session = MockSession()
@@ -1343,63 +1382,74 @@ def test_validate_cad_error_propagates_exit_code():
   assert "error" in result.lower(), f"Expected error for invalid DXF, got: {result}"
 
 
-def test_validate_format_ifc_requires_header():
-  """IFC validation should reject files without ISO-10303-21 header."""
-  session = MockSession()
-  session.set_file("model.ifc", b"just some plain text, not an IFC file")
-  shared = serve.SharedState(session)
+class OfflineCADSession(MockSession):
+  async def exec(self, command, timeout_sec=120):
+    import subprocess
 
-  original_exec = session.exec
-  async def mock_exec(command, timeout_sec=120):
-    if "file -b" in command:
-      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
-    if "ISO-10303-21" in command and "head" in command:
-      return {"exit_code": 1, "output": "INVALID\n", "timed_out": False, "truncated": False}
-    return await original_exec(command, timeout_sec)
-  session.exec = mock_exec
-
-  result = run(shared._validate_file_format("/app/model.ifc", "ifc"))
-  assert result is not None
-  assert "IFC" in result or "ISO-10303-21" in result
+    args = shlex.split(command)
+    assert args[:2] == ["python3", "-c"]
+    completed = subprocess.run(
+        [sys.executable, "-I", "-S", *args[1:]], capture_output=True,
+        text=True, check=False, timeout=timeout_sec,
+    )
+    return {"exit_code": completed.returncode, "output": completed.stdout + completed.stderr}
 
 
-def test_validate_format_ifc_accepts_valid_header():
-  """IFC validation should accept files with ISO-10303-21 header."""
-  session = MockSession()
-  session.set_file("model.ifc", b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-10303-21;")
-  shared = serve.SharedState(session)
+def test_validate_format_ifc_checks_record_boundaries_and_references():
+  shared = serve.SharedState(OfflineCADSession())
+  with tempfile.TemporaryDirectory() as tmp:
+    model = Path(tmp) / "test.ifc"
+    valid = """ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+/* #888 and ; are comment text */
+#2=IFCPROXY('Quoted ''; #999 is text',
+   #1);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    model.write_text(valid)
+    assert run(shared._validate_file_format(str(model), "ifc")) is None
+    model.write_text(valid.replace("   #1);", "   #77);"))
+    assert "unresolved STEP references" in run(shared._validate_file_format(str(model), "ifc"))
+    model.write_text(valid.replace("#2=IFCPROXY", "#1=IFCPROXY"))
+    assert "duplicate STEP instance" in run(shared._validate_file_format(str(model), "ifc"))
+    model.write_text(valid.replace("END-ISO-10303-21;", ""))
+    assert "END-ISO-10303-21" in run(shared._validate_file_format(str(model), "ifc"))
+    model.write_text("A note mentioning ISO-10303-21;")
+    assert "signature" in run(shared._validate_file_format(str(model), "ifc"))
 
-  original_exec = session.exec
-  async def mock_exec(command, timeout_sec=120):
-    if "file -b" in command:
-      return {"exit_code": 0, "output": "ISO-10303-21", "timed_out": False, "truncated": False}
-    if "ISO-10303-21" in command and "head" in command:
-      return {"exit_code": 0, "output": "VALID_IFC\n", "timed_out": False, "truncated": False}
-    return await original_exec(command, timeout_sec)
-  session.exec = mock_exec
 
-  result = run(shared._validate_file_format("/app/model.ifc", "ifc"))
-  assert result is None, f"Expected None (valid) for proper IFC, got: {result}"
+def test_validate_format_dxf_checks_group_pairs_and_end_record():
+  shared = serve.SharedState(OfflineCADSession())
+  with tempfile.TemporaryDirectory() as tmp:
+    drawing = Path(tmp) / "test.dxf"
+    valid = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nWALLS\n0\nENDSEC\n0\nEOF\n"
+    drawing.write_text(valid)
+    assert run(shared._validate_file_format(str(drawing), "dxf")) is None
+    drawing.write_text(valid.removesuffix("0\nEOF\n"))
+    assert "missing DXF EOF" in run(shared._validate_file_format(str(drawing), "dxf"))
+    drawing.write_text("A note mentioning ENTITIES and EOF")
+    assert "group code" in run(shared._validate_file_format(str(drawing), "dxf"))
+    drawing.write_bytes(b"AutoCAD Binary DXF\r\n\x1a\0")
+    assert "NOT_VERIFIED" in run(shared._validate_file_format(str(drawing), "dxf"))
 
 
-def test_validate_format_dxf_requires_structure():
-  """DXF validation should reject files without DXF structure markers."""
-  session = MockSession()
-  session.set_file("drawing.dxf", b"just plain text without DXF structure")
-  shared = serve.SharedState(session)
-
-  original_exec = session.exec
-  async def mock_exec(command, timeout_sec=120):
-    if "file -b" in command:
-      return {"exit_code": 0, "output": "ASCII text", "timed_out": False, "truncated": False}
-    if "SECTION" in command and "head" in command:
-      return {"exit_code": 1, "output": "INVALID\n", "timed_out": False, "truncated": False}
-    return await original_exec(command, timeout_sec)
-  session.exec = mock_exec
-
-  result = run(shared._validate_file_format("/app/drawing.dxf", "dxf"))
-  assert result is not None
-  assert "DXF" in result
+def test_validate_cad_without_optional_libraries_reports_counts_and_limits():
+  shared = serve.SharedState(OfflineCADSession())
+  with tempfile.TemporaryDirectory() as tmp:
+    drawing = Path(tmp) / "test.dxf"
+    drawing.write_text("0\nSECTION\n2\nENTITIES\n0\nLINE\n0\nCIRCLE\n0\nENDSEC\n0\nEOF\n")
+    result = json.loads(run(shared.validate_cad(str(drawing), "entities")))
+    assert result["backend"] == "stdlib"
+    assert result["entity_counts"] == {"LINE": 1, "CIRCLE": 1}
+    result = json.loads(run(shared.validate_cad(str(drawing), "bounds")))
+    assert result["status"] == "NOT_VERIFIED"
+    assert "ezdxf" in result["reason"]
+    assert "min" not in result and "max" not in result
 
 
 def test_validate_format_csv_checks_structure():

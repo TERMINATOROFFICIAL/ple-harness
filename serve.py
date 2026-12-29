@@ -33,6 +33,7 @@ import os
 import posixpath
 import re
 import shlex
+from pathlib import Path
 
 import openai
 import taskbridge
@@ -371,7 +372,7 @@ DOC_TOOLS = [
     ),
     tool(
         "validate_cad",
-        "Validate CAD/BIM files. Supports DXF (geometry, entities) and IFC (BIM structure, elements). Checks file integrity, entity counts, and bounding box.",
+        "Inspect DXF and IFC files. Basic structure and entity counts work offline with standard-library Python. Geometry bounds require ezdxf or IfcOpenShell.",
         ["path"],
         path={"type": "string", "description": "Path to the DXF or IFC file"},
         check_type={
@@ -1376,11 +1377,13 @@ print(json.dumps(result, sort_keys=True))"""
       based on structural checks.
     """
     full_path = self.path(path)
-    is_ifc = full_path.lower().endswith((".ifc", ".ifcz"))
+    is_ifc = full_path.lower().endswith((".ifc", ".ifcz", ".ifczip"))
     is_dxf = full_path.lower().endswith(".dxf")
 
     if not (is_ifc or is_dxf):
       return f"error: unsupported file type. Expected .dxf or .ifc, got: {full_path}"
+    if check_type not in ("info", "entities", "bounds", "validate"):
+      return "error: check_type must be info, entities, bounds, or validate."
 
     if is_dxf:
       # DXF validation using ezdxf — proper multi-line script with
@@ -1401,6 +1404,8 @@ try:
     elif check == 'bounds':
         from ezdxf import bbox
         extents = bbox.extents(doc.modelspace())
+        if not extents.has_data:
+            sys.exit('no supported DXF modelspace geometry found')
         print(json.dumps({'min': list(extents.extmin), 'max': list(extents.extmax)}))
     elif check == 'validate':
         auditor = doc.audit()
@@ -1433,20 +1438,26 @@ try:
             counts[t] = counts.get(t, 0) + 1
         print(json.dumps(counts, indent=2))
     elif check == 'bounds':
-        # Compute bounding box from all product geometries
+        import math
         import ifcopenshell.geom
         settings = ifcopenshell.geom.settings()
+        settings.set('use-world-coords', True)
         min_x = min_y = min_z = float('inf')
         max_x = max_y = max_z = float('-inf')
         count = 0
         failed = 0
         geometry_errors = []
-        total = len(ifc.by_type('IfcProduct'))
-        for p in ifc.by_type('IfcProduct'):
+        products = ifc.by_type('IfcProduct')
+        total = len(products)
+        for p in products:
+            if not p.Representation:
+                continue
             try:
                 shape = ifcopenshell.geom.create_shape(settings, p)
-                for v in shape.geometry.verts:
-                    x, y, z = v[0], v[1], v[2]
+                vertices = shape.geometry.verts
+                if not vertices or len(vertices) % 3 or not all(map(math.isfinite, vertices)):
+                    raise ValueError('no valid XYZ vertices')
+                for x, y, z in zip(vertices[::3], vertices[1::3], vertices[2::3]):
                     min_x = min(min_x, x); max_x = max(max_x, x)
                     min_y = min(min_y, y); max_y = max(max_y, y)
                     min_z = min(min_z, z); max_z = max(max_z, z)
@@ -1456,11 +1467,12 @@ try:
                 if len(geometry_errors) < 10:
                     geometry_errors.append({'id': p.id(), 'type': p.is_a(), 'error': str(e)})
         if count == 0:
-            print(json.dumps({'error': f'No geometry found in IFC model ({total} products, all failed)'}))
+            print(json.dumps({'error': f'No geometry found in IFC model ({total} products, {failed} extraction errors)'}))
             sys.exit(1)
         result = {'min': [min_x, min_y, min_z], 'max': [max_x, max_y, max_z],
                   'products_with_geometry': count, 'products_total': total,
-                  'products_failed': failed, 'geometry_errors': geometry_errors,
+                  'products_failed': failed, 'products_without_representation': total - count - failed,
+                  'geometry_errors': geometry_errors, 'coordinate_space': 'world', 'units': 'm',
                   'validation_scope': 'geometry_bounds_only_not_engineering_compliance'}
         if failed > 0:
             result['warning'] = f'{failed}/{total} products had geometry extraction errors — bounds may be incomplete'
@@ -1507,6 +1519,9 @@ except Exception as e:
     result = await self.session.exec(cmd, timeout_sec=120)
     if result.get("truncated"):
       return "error: CAD validation output was truncated by the output size limit."
+    if result.get("exit_code") == 2:
+      report = await self.offline_cad_check(full_path, "ifc" if is_ifc else "dxf", check_type)
+      return json.dumps(report)
     if result.get("exit_code") == 0:
       output = result.get("output", "").strip()
       return output or "(no output)"
@@ -1515,6 +1530,21 @@ except Exception as e:
     if output:
       return f"error: {output}"
     return f"error: CAD validation failed (exit {result.get('exit_code')}): {result.get('output', 'Unknown error')}"
+
+  async def offline_cad_check(self, path, file_format, check_type):
+    """Run the bundled standard-library checker inside the task container."""
+    script = Path(__file__).with_name("cad_checks.py").read_text(encoding="utf-8")
+    args = shlex.join([path, check_type, file_format])
+    command = f"python3 -c {shlex.quote(script)} {args}"
+    result = await self.session.exec(command, timeout_sec=60)
+    if result.get("exit_code") == 0 and not (result.get("truncated") or result.get("timed_out")):
+      try:
+        report = json.loads(result.get("output", ""))
+        if isinstance(report, dict):
+          return report
+      except ValueError:
+        pass
+    return {"status": "NOT_VERIFIED", "reason": "standard-library CAD check did not complete"}
 
   async def facts_ledger_tool(
       self, action: str, category: str = "", fact: str = "",
@@ -2470,25 +2500,10 @@ with zipfile.ZipFile(path) as archive:
       if check.get("exit_code") != 0:
         return f"{expected_format.upper()} is corrupt or missing required parts: {check.get('output', '')[:200]}"
 
-    elif expected_format in ("ifc",):
-      # IFC files must start with ISO-10303-21 header (STEP format)
-      # Do NOT accept generic "text" — check for the actual IFC magic
-      header_check = await self.session.exec(
-          f"head -c 200 {quoted} 2>/dev/null | grep -q 'ISO-10303-21' && echo 'VALID_IFC' || echo 'INVALID'",
-          timeout_sec=10,
-      )
-      if "VALID_IFC" not in header_check.get("output", ""):
-        return "expected IFC (ISO-10303-21 STEP format) but file does not have IFC header"
-
-    elif expected_format in ("dxf",):
-      # DXF files must contain DXF structure markers (SECTION, ENTITIES, EOF)
-      # Do NOT accept generic "text" — check for actual DXF structure
-      structure_check = await self.session.exec(
-          f"head -c 4096 {quoted} 2>/dev/null | grep -qE 'SECTION|ENTITIES|EOF' && echo 'VALID_DXF' || echo 'INVALID'",
-          timeout_sec=10,
-      )
-      if "VALID_DXF" not in structure_check.get("output", ""):
-        return "expected DXF but file does not contain DXF structure markers (SECTION/ENTITIES/EOF)"
+    elif expected_format in ("ifc", "dxf"):
+      report = await self.offline_cad_check(full_path, expected_format, "validate")
+      if report.get("status") != "PASS":
+        return f"{expected_format.upper()} integrity {report.get('status')}: {report.get('reason', '')}"
 
     elif expected_format in ("csv",):
       # CSV must have at least one row with consistent column count

@@ -47,7 +47,7 @@ Three-role plan-verify loop:
 | Tool | Description |
 |------|-------------|
 | `check_deliverables` | Check file existence, size, supported format signatures, and archive integrity |
-| `validate_cad` | DXF/IFC file-integrity and geometry checks; not engineering compliance |
+| `validate_cad` | Offline DXF and IFC structure and entity checks, with geometry bounds when CAD libraries are installed |
 | `verify_calc` | Safe AST-based expression evaluation (no arbitrary code execution) |
 
 ### Engineering
@@ -153,6 +153,7 @@ Verification status is logged and is not appended to the graded final answer.
 | File | Purpose |
 |------|---------|
 | `serve.py` | Agent loop, tools, MCP, context management |
+| `cad_checks.py` | Standard-library structural checks run inside the task container |
 | `harness.py` | Entry point alias |
 | `taskbridge.py` | Serve protocol implementation |
 | `requirements.txt` | Pinned dependencies (openai, websockets) |
@@ -201,6 +202,7 @@ docker run --rm --network none \
 | Offline PDF extraction | 129 tests passed. Page selections are validated before extraction, and the Poppler fallback reports a failed page instead of silently returning a partial result. Empty text and missing local tools have separate messages. |
 | Offline workbook and drawing inspection | 130 tests passed. Both Excel readers returned only rows 1–2 across 11 tabs of an official pilot workbook. The standard-library reader passed with Docker networking disabled. PyMuPDF and Poppler each rendered more than 250,000 PNG bytes from a pilot PDF, transferred the image outside the 100,000-byte text cap, and removed the temporary image. |
 | Offline task input checks | The Poppler text fallback extracted page 1 of an official pilot PDF and reported an out-of-range page. The harness also loaded all seven PNG drawings from the mechanical pilot. The official kit validated and rebuilt `4a5fdeb`, and its serve image passed the WebSocket smoke test with Docker networking disabled. |
+| Offline CAD checks | 131 tests passed. In Docker with networking disabled and optional CAD libraries unavailable, all three IFCs and nine DXFs under the official pilot's project inputs passed the structural checks and returned entity counts. With the optional libraries installed in a separate local environment, nine DXF drawings and two IFCs returned bounds. The third IFC contained no represented geometry and reported that explicitly. |
 
 ## Working in an offline task container
 
@@ -222,6 +224,22 @@ library, and supplied inputs.
 - Write the requested deliverables to the task paths and reopen them before
   finishing. Archive, image, and CAD checks cover file structure. Engineering
   correctness still requires task-specific calculations and verification.
+
+### CAD and IFC checks
+
+Use `validate_cad` with `info`, `entities`, or `validate` to inspect a local
+file. Without CAD libraries, the checker reads IFC STEP records and checks
+section boundaries, duplicate instance IDs, and unresolved references.
+For ASCII DXF it checks group-code pairs and section boundaries, and reports the
+version, drawing units code, and entity counts from the `ENTITIES` section.
+The deliverable checklist uses the same structural checks. Binary DXF and
+compressed IFC require their respective CAD libraries.
+
+Use `bounds` where the task already has `ezdxf` or IfcOpenShell. IFC bounds
+are in world coordinates in meters. The report identifies geometry
+extraction failures that can make bounds incomplete. Without those libraries,
+the tool reports bounds as `NOT_VERIFIED`. The basic checks do not establish
+schema conformance, geometry validity, or engineering compliance.
 
 ## Run the official benchmark
 
