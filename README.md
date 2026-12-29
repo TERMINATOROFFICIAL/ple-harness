@@ -203,6 +203,7 @@ docker run --rm --network none \
 | Offline workbook and drawing inspection | 130 tests passed. Both Excel readers returned only rows 1–2 across 11 tabs of an official pilot workbook. The standard-library reader passed with Docker networking disabled. PyMuPDF and Poppler each rendered more than 250,000 PNG bytes from a pilot PDF, transferred the image outside the 100,000-byte text cap, and removed the temporary image. |
 | Offline task input checks | The Poppler text fallback extracted page 1 of an official pilot PDF and reported an out-of-range page. The harness also loaded all seven PNG drawings from the mechanical pilot. The official kit validated and rebuilt `4a5fdeb`, and its serve image passed the WebSocket smoke test with Docker networking disabled. |
 | Offline CAD checks | 131 tests passed. In Docker with networking disabled and optional CAD libraries unavailable, all three IFCs and nine DXFs under the official pilot's project inputs passed the structural checks and returned entity counts. With the optional libraries installed in a separate local environment, nine DXF drawings and two IFCs returned bounds. The third IFC contained no represented geometry and reported that explicitly. |
+| CAD build verification | The official kit validated and rebuilt `e270493`. The packaged serve image passed the WebSocket smoke test and repeated the checks on all 12 pilot CAD files with Docker networking disabled. |
 
 ## Working in an offline task container
 
